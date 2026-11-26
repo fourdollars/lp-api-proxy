@@ -44,6 +44,15 @@ class CharmLayoutTest(unittest.TestCase):
         self.assertIn("NO_PROXY", common)
         self.assertIn("PROXY_ALLOWED_ORIGINS", common)
 
+    def test_destructive_charmcraft_workflows_match_charmcraft_base(self):
+        charmcraft = (REPO_ROOT / "charmcraft.yaml").read_text()
+        self.assertIn("base: ubuntu@24.04", charmcraft)
+        for rel in (".github/workflows/test.yaml", ".github/workflows/publish.yaml"):
+            workflow = (REPO_ROOT / rel).read_text()
+            if "charmcraft pack --destructive-mode" in workflow:
+                self.assertIn("runs-on: ubuntu-24.04", workflow, f"{rel} must pin ubuntu-24.04")
+                self.assertNotIn("runs-on: ubuntu-latest", workflow, f"{rel} must not use ubuntu-latest")
+
 
 if __name__ == "__main__":
     unittest.main()
