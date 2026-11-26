@@ -381,26 +381,10 @@ def _group_name_from_link(value):
     return None
 
 
-def _group_full_url(name):
-    if not name:
-        return None
-    return f"https://launchpad.net/~{name}"
-
-
-def _groups_full_from_groups(groups):
-    urls = []
-    for name in groups or []:
-        full = _group_full_url(name)
-        if full:
-            urls.append(full)
-    return urls
-
-
 def _extract_groups_from_membership_entry(entry):
     names = set()
-    urls = set()
     if not isinstance(entry, dict):
-        return names, urls
+        return names
 
     for key in ("web_link", "self_link", "team_link"):
         value = entry.get(key)
@@ -408,9 +392,6 @@ def _extract_groups_from_membership_entry(entry):
             name = _group_name_from_link(value)
             if name:
                 names.add(name)
-                full = _group_full_url(name)
-                if full:
-                    urls.add(full)
 
     team = entry.get("team")
     if isinstance(team, dict):
@@ -423,18 +404,12 @@ def _extract_groups_from_membership_entry(entry):
                 name = _group_name_from_link(value)
                 if name:
                     names.add(name)
-                    full = _group_full_url(name)
-                    if full:
-                        urls.add(full)
 
     name = entry.get("name")
     if isinstance(name, str) and name and " " not in name:
         names.add(name)
-        full = _group_full_url(name)
-        if full:
-            urls.add(full)
 
-    return names, urls
+    return names
 
 
 def _lp_fetch_groups(oauth_authorization_header, me_data):
@@ -442,22 +417,53 @@ def _lp_fetch_groups(oauth_authorization_header, me_data):
     # super_teams/team_memberships would additionally pull in indirect,
     # ancestor-team relationships that don't represent teams the user
     # actually joined.
+    #
+    # Launchpad returns HTTP 401 (launchpad.LimitedView) on authenticated
+    # memberships_details requests when the user belongs to any private team
+    # (e.g. ~canonical) and the OAuth token only has READ_PUBLIC scope. When
+    # that happens, fall back to an unauthenticated request so public direct
+    # memberships are still returned.
     link = me_data.get("memberships_details_collection_link")
 
     group_names = set()
-    group_urls = set()
     visited = set()
+    headers = (
+        {"Authorization": oauth_authorization_header}
+        if oauth_authorization_header
+        else {}
+    )
     while isinstance(link, str) and link and link not in visited:
         visited.add(link)
         try:
             resp = requests.get(
                 link,
-                headers={"Authorization": oauth_authorization_header},
+                headers=headers,
                 timeout=LP_REQUEST_TIMEOUT_SECONDS,
             )
         except requests.RequestException as exc:
             logger.warning("Failed to fetch Launchpad groups from %s: %s", link, exc)
             break
+        if resp.status_code in (401, 403) and headers:
+            logger.warning(
+                "Authenticated Launchpad groups request failed for %s: HTTP %s; "
+                "falling back to anonymous public memberships",
+                link,
+                resp.status_code,
+            )
+            headers = {}
+            try:
+                resp = requests.get(
+                    link,
+                    headers=headers,
+                    timeout=LP_REQUEST_TIMEOUT_SECONDS,
+                )
+            except requests.RequestException as exc:
+                logger.warning(
+                    "Failed to fetch anonymous Launchpad groups from %s: %s",
+                    link,
+                    exc,
+                )
+                break
         if resp.status_code != requests.codes.ok:
             logger.warning(
                 "Launchpad groups request failed for %s: HTTP %s",
@@ -467,12 +473,10 @@ def _lp_fetch_groups(oauth_authorization_header, me_data):
             break
         payload = resp.json()
         for entry in payload.get("entries", []):
-            names, urls = _extract_groups_from_membership_entry(entry)
-            group_names.update(names)
-            group_urls.update(urls)
+            group_names.update(_extract_groups_from_membership_entry(entry))
         link = payload.get("next_collection_link")
 
-    return sorted(group_names), sorted(group_urls)
+    return sorted(group_names)
 
 
 def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
@@ -507,19 +511,14 @@ def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
             detail=f"Failed to fetch Launchpad user info: {resp.text}",
         )
     data = resp.json()
-    groups, _ = _lp_fetch_groups(auth, data)
+    groups = _lp_fetch_groups(auth, data)
     username = data.get("name", oauth_token)
     email = _lp_extract_preferred_email(data)
-    # Omit groups_full here so the stateless lp-code JWT stays compact;
-    # /oauth2/token and /oauth2/userinfo derive groups_full from groups.
     user = {
         "sub": username,
         "username": username,
         "user_id": username,
         "name": data.get("display_name", data.get("name", "")),
-        "profile": data.get(
-            "web_link", f"https://launchpad.net/~{data.get('name', '')}"
-        ),
         "groups": groups,
     }
     if email:
@@ -709,11 +708,9 @@ def oidc_provider_discovery(request: Request = None):
             "username",
             "user_id",
             "name",
-            "profile",
             "email",
             "email_verified",
             "groups",
-            "groups_full",
             "iss",
             "aud",
             "exp",
@@ -953,9 +950,6 @@ def oauth2_launchpad_token(
 
     user = code_claims["user"]
     groups = user.get("groups", [])
-    groups_full = user.get("groups_full")
-    if groups_full is None:
-        groups_full = _groups_full_from_groups(groups)
     now = int(time.time())
     oauth_consumer_key = code_claims.get("oauth_consumer_key", PROXY_OIDC_CLIENT_ID)
 
@@ -967,9 +961,7 @@ def oauth2_launchpad_token(
             "username": user.get("username", user["sub"]),
             "user_id": user.get("user_id", user["sub"]),
             "name": user["name"],
-            "profile": user["profile"],
             "groups": groups,
-            "groups_full": groups_full,
             "iat": now,
             "exp": now + PROXY_JWT_TTL_SECONDS,
             **({"email": user["email"]} if user.get("email") else {}),
@@ -987,7 +979,6 @@ def oauth2_launchpad_token(
             "user_id": user.get("user_id", user["sub"]),
             "lp_oauth_consumer_key": oauth_consumer_key,
             "name": user["name"],
-            "profile": user["profile"],
             "groups": groups,
             "lp_cred": code_claims["lp_cred"],
             **({"email": user["email"]} if user.get("email") else {}),
@@ -1017,18 +1008,13 @@ def oauth2_launchpad_userinfo(
     if claims.get("typ") != "lp-access":
         raise HTTPException(status_code=401, detail="Not a valid Launchpad access token")
     groups = claims.get("groups", [])
-    groups_full = claims.get("groups_full")
-    if groups_full is None:
-        groups_full = _groups_full_from_groups(groups)
     return {
         "sub": claims.get("sub"),
         "username": claims.get("username", claims.get("sub")),
         "user_id": claims.get("user_id", claims.get("sub")),
         "lp_oauth_consumer_key": claims.get("lp_oauth_consumer_key"),
         "name": claims.get("name"),
-        "profile": claims.get("profile"),
         "groups": groups,
-        "groups_full": groups_full,
         **({"email": claims["email"]} if claims.get("email") else {}),
         **({"email_verified": claims["email_verified"]} if claims.get("email") else {}),
     }

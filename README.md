@@ -48,10 +48,11 @@ Per-user Launchpad credentials are encrypted inside `lp_cred` and carried in sig
 The OIDC `userinfo` response includes:
 
 - `sub`
+- `username`
+- `user_id`
 - `name`
-- `profile`
-- `groups` (Launchpad team names, e.g. `my-group`)
-- `groups_full` (full Launchpad team URLs)
+- `email` and `email_verified` (when Launchpad exposes a confirmed email)
+- `groups` (direct Launchpad team names, e.g. `my-group`)
 
 ## OIDC endpoints (for Concourse)
 
