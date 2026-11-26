@@ -92,6 +92,7 @@ The OIDC `userinfo` response includes:
 | `LP_CONSUMER_KEY` | Launchpad OAuth 1.0a consumer key (default: `lp-api-proxy`). |
 | `LP_CONSUMER_SECRET` | Launchpad consumer secret (typically empty for Launchpad). |
 | `LP_SIGNATURE_METHOD` | `PLAINTEXT` (default) or `HMAC-SHA1`. |
+| `LP_REQUEST_TIMEOUT_SECONDS` | Timeout in seconds for outbound Launchpad HTTP requests (default: `15`). |
 | `PROXY_JWT_ISSUER` | Issuer claim override (default: `PROXY_BASE_URL`). |
 | `PROXY_JWT_AUDIENCE` | Access-token audience (default: `concourse-ci`). |
 | `PROXY_JWT_TTL_SECONDS` | Access-token lifetime (default: `2592000`). |

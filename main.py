@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -27,8 +28,11 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric import rsa as _rsa_gen
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+logger = logging.getLogger(__name__)
+
 LAUNCHPAD_URL = "https://launchpad.net"
 LAUNCHPAD_API = "https://api.launchpad.net"
+LP_REQUEST_TIMEOUT_SECONDS = float(os.environ.get("LP_REQUEST_TIMEOUT_SECONDS", "15"))
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
@@ -383,6 +387,15 @@ def _group_full_url(name):
     return f"https://launchpad.net/~{name}"
 
 
+def _groups_full_from_groups(groups):
+    urls = []
+    for name in groups or []:
+        full = _group_full_url(name)
+        if full:
+            urls.append(full)
+    return urls
+
+
 def _extract_groups_from_membership_entry(entry):
     names = set()
     urls = set()
@@ -425,28 +438,39 @@ def _extract_groups_from_membership_entry(entry):
 
 
 def _lp_fetch_groups(oauth_authorization_header, me_data):
-    links = []
-    for key in (
-        "memberships_details_collection_link",
-        "memberships_collection_link",
-        "super_teams_collection_link",
-        "team_memberships_collection_link",
-    ):
-        link = me_data.get(key)
-        if isinstance(link, str) and link:
-            links.append(link)
+    # Only direct memberships (memberships_details_collection_link) are used.
+    # super_teams/team_memberships would additionally pull in indirect,
+    # ancestor-team relationships that don't represent teams the user
+    # actually joined.
+    link = me_data.get("memberships_details_collection_link")
 
     group_names = set()
     group_urls = set()
-    for link in dict.fromkeys(links):
-        resp = requests.get(link, headers={"Authorization": oauth_authorization_header})
+    visited = set()
+    while isinstance(link, str) and link and link not in visited:
+        visited.add(link)
+        try:
+            resp = requests.get(
+                link,
+                headers={"Authorization": oauth_authorization_header},
+                timeout=LP_REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Failed to fetch Launchpad groups from %s: %s", link, exc)
+            break
         if resp.status_code != requests.codes.ok:
-            continue
+            logger.warning(
+                "Launchpad groups request failed for %s: HTTP %s",
+                link,
+                resp.status_code,
+            )
+            break
         payload = resp.json()
         for entry in payload.get("entries", []):
             names, urls = _extract_groups_from_membership_entry(entry)
             group_names.update(names)
             group_urls.update(urls)
+        link = payload.get("next_collection_link")
 
     return sorted(group_names), sorted(group_urls)
 
@@ -459,19 +483,35 @@ def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
         token_secret=oauth_token_secret,
         signature_method=LP_SIGNATURE_METHOD,
     )
-    resp = requests.get(
-        f"{LAUNCHPAD_API}/devel/people/+me",
-        headers={"Authorization": auth},
-    )
+    me_url = f"{LAUNCHPAD_API}/devel/people/+me"
+    try:
+        resp = requests.get(
+            me_url,
+            headers={"Authorization": auth},
+            timeout=LP_REQUEST_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as exc:
+        logger.error("Failed to fetch Launchpad user info from %s: %s", me_url, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to fetch Launchpad user info: {exc}",
+        )
     if resp.status_code != requests.codes.ok:
+        logger.error(
+            "Failed to fetch Launchpad user info from %s: HTTP %s",
+            me_url,
+            resp.status_code,
+        )
         raise HTTPException(
             status_code=502,
             detail=f"Failed to fetch Launchpad user info: {resp.text}",
         )
     data = resp.json()
-    groups, groups_full = _lp_fetch_groups(auth, data)
+    groups, _ = _lp_fetch_groups(auth, data)
     username = data.get("name", oauth_token)
     email = _lp_extract_preferred_email(data)
+    # Omit groups_full here so the stateless lp-code JWT stays compact;
+    # /oauth2/token and /oauth2/userinfo derive groups_full from groups.
     user = {
         "sub": username,
         "username": username,
@@ -481,7 +521,6 @@ def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
             "web_link", f"https://launchpad.net/~{data.get('name', '')}"
         ),
         "groups": groups,
-        "groups_full": groups_full,
     }
     if email:
         user["email"] = email
@@ -592,7 +631,11 @@ def request_token(
         "oauth_signature": oauth_signature,
     }
 
-    response = requests.post(f"{LAUNCHPAD_URL}/+request-token", data=data)
+    response = requests.post(
+        f"{LAUNCHPAD_URL}/+request-token",
+        data=data,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
+    )
 
     if response.status_code == requests.codes.ok:
         return response.text
@@ -631,7 +674,11 @@ def access_token(
         "oauth_signature": oauth_signature,
     }
 
-    response = requests.post(f"{LAUNCHPAD_URL}/+access-token", data=data)
+    response = requests.post(
+        f"{LAUNCHPAD_URL}/+access-token",
+        data=data,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
+    )
     if response.status_code == requests.codes.ok:
         return response.text
 
@@ -714,8 +761,12 @@ def oauth2_launchpad_login(
     response = requests.post(
         f"{LAUNCHPAD_URL}/+request-token",
         data=request_token_data,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code != requests.codes.ok:
+        logger.error(
+            "Launchpad +request-token failed: HTTP %s", response.status_code
+        )
         raise HTTPException(status_code=response.status_code, detail=response.text)
 
     req = dict(urllib.parse.parse_qsl(response.text))
@@ -787,9 +838,14 @@ def oauth2_launchpad_callback(
         url=f"{LAUNCHPAD_URL}/+access-token",
     )
     response = requests.post(
-        f"{LAUNCHPAD_URL}/+access-token", data=access_token_data
+        f"{LAUNCHPAD_URL}/+access-token",
+        data=access_token_data,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code != requests.codes.ok:
+        logger.error(
+            "Launchpad +access-token failed: HTTP %s", response.status_code
+        )
         raise HTTPException(status_code=response.status_code, detail=response.text)
 
     access = dict(urllib.parse.parse_qsl(response.text))
@@ -896,6 +952,10 @@ def oauth2_launchpad_token(
             raise HTTPException(status_code=400, detail="code_verifier mismatch")
 
     user = code_claims["user"]
+    groups = user.get("groups", [])
+    groups_full = user.get("groups_full")
+    if groups_full is None:
+        groups_full = _groups_full_from_groups(groups)
     now = int(time.time())
     oauth_consumer_key = code_claims.get("oauth_consumer_key", PROXY_OIDC_CLIENT_ID)
 
@@ -908,8 +968,8 @@ def oauth2_launchpad_token(
             "user_id": user.get("user_id", user["sub"]),
             "name": user["name"],
             "profile": user["profile"],
-            "groups": user.get("groups", []),
-            "groups_full": user.get("groups_full", []),
+            "groups": groups,
+            "groups_full": groups_full,
             "iat": now,
             "exp": now + PROXY_JWT_TTL_SECONDS,
             **({"email": user["email"]} if user.get("email") else {}),
@@ -928,8 +988,7 @@ def oauth2_launchpad_token(
             "lp_oauth_consumer_key": oauth_consumer_key,
             "name": user["name"],
             "profile": user["profile"],
-            "groups": user.get("groups", []),
-            "groups_full": user.get("groups_full", []),
+            "groups": groups,
             "lp_cred": code_claims["lp_cred"],
             **({"email": user["email"]} if user.get("email") else {}),
             **({"email_verified": user["email_verified"]} if user.get("email") else {}),
@@ -957,6 +1016,10 @@ def oauth2_launchpad_userinfo(
     claims = _verify_jwt(token, audience=PROXY_JWT_AUDIENCE)
     if claims.get("typ") != "lp-access":
         raise HTTPException(status_code=401, detail="Not a valid Launchpad access token")
+    groups = claims.get("groups", [])
+    groups_full = claims.get("groups_full")
+    if groups_full is None:
+        groups_full = _groups_full_from_groups(groups)
     return {
         "sub": claims.get("sub"),
         "username": claims.get("username", claims.get("sub")),
@@ -964,8 +1027,8 @@ def oauth2_launchpad_userinfo(
         "lp_oauth_consumer_key": claims.get("lp_oauth_consumer_key"),
         "name": claims.get("name"),
         "profile": claims.get("profile"),
-        "groups": claims.get("groups", []),
-        "groups_full": claims.get("groups_full", []),
+        "groups": groups,
+        "groups_full": groups_full,
         **({"email": claims["email"]} if claims.get("email") else {}),
         **({"email_verified": claims["email_verified"]} if claims.get("email") else {}),
     }
@@ -980,7 +1043,10 @@ async def devel_get(
     if resolved_authorization:
         headers["Authorization"] = resolved_authorization
     response = requests.get(
-        f"{LAUNCHPAD_API}/devel/{api}", headers=headers, params=request.query_params
+        f"{LAUNCHPAD_API}/devel/{api}",
+        headers=headers,
+        params=request.query_params,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == requests.codes.ok:
         return json.loads(response.text)
@@ -1001,6 +1067,7 @@ async def devel_post(
         headers=headers,
         params=request.query_params,
         data=payload,
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == requests.codes.ok:
         return json.loads(response.text)
@@ -1021,6 +1088,7 @@ async def devel_patch(
         headers=headers,
         params=request.query_params,
         data=json.dumps(payload),
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == requests.codes.ok:
         return json.loads(response.text)
@@ -1041,6 +1109,7 @@ async def devel_put(
         headers=headers,
         params=request.query_params,
         data=json.dumps(payload),
+        timeout=LP_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code == requests.codes.ok:
         return json.loads(response.text)
