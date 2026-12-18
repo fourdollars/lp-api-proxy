@@ -191,7 +191,6 @@ async function lpLogin() {
   sessionStorage.setItem("lp_state", state);
   const p = new URLSearchParams({
     response_type: "code",
-    client_id: "concourse-ci",
     redirect_uri: redirectUri,
     state,
     nonce: randomString(16),
@@ -207,7 +206,6 @@ async function lpExchange(code) {
     grant_type: "authorization_code",
     code,
     redirect_uri: redirectUri,
-    client_id: "concourse-ci",
     code_verifier: sessionStorage.getItem("lp_verifier") || "",
   });
   const r = await fetch("/oauth2/token", { method: "POST", body });

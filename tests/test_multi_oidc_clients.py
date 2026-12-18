@@ -414,6 +414,69 @@ class MultiOidcClientsTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_example_html_omits_hardcoded_client_id_and_works_with_custom_default_client_id(self):
+        from pathlib import Path
+
+        html = (Path(__file__).resolve().parents[1] / "static" / "example.html").read_text()
+        self.assertNotIn('client_id: "concourse-ci"', html)
+
+        m = _reload_main(
+            {
+                "PROXY_BASE_URL": "https://proxy.example.com",
+                "PROXY_ALLOWED_ORIGINS": "https://ci.example.com",
+                "PROXY_OIDC_CLIENT_ID": "custom-concourse",
+                "PROXY_OIDC_CLIENT_SECRET": "custom-secret",
+            }
+        )
+        req = _make_request("https://proxy.example.com")
+        verifier, challenge = _pkce_pair()
+        fake_lp_resp = mock.Mock(
+            status_code=200, text="oauth_token=req-t&oauth_token_secret=req-s"
+        )
+        with mock.patch.object(m.requests, "post", return_value=fake_lp_resp):
+            resp = m.oauth2_launchpad_login(
+                request=req,
+                client_id=None,
+                redirect_uri="https://proxy.example.com/example.html",
+                code_challenge=challenge,
+                code_challenge_method="S256",
+            )
+        self.assertEqual(resp.status_code, 307)
+
+        code = m._sign_jwt(
+            {
+                "typ": "lp-code",
+                "client_id": "custom-concourse",
+                "redirect_uri": "https://proxy.example.com/example.html",
+                "code_challenge": challenge,
+                "oauth_consumer_key": "custom-concourse (https://proxy.example.com)",
+                "lp_cred": "dummy",
+                "user": {
+                    "sub": "alice",
+                    "username": "alice",
+                    "user_id": "alice",
+                    "name": "Alice",
+                    "groups": [],
+                },
+            },
+            120,
+        )
+        tokens = m.oauth2_launchpad_token(
+            grant_type="authorization_code",
+            code=code,
+            redirect_uri="https://proxy.example.com/example.html",
+            client_id=None,
+            client_secret=None,
+            code_verifier=verifier,
+        )
+        id_claims = m.jwt.decode(
+            tokens["id_token"],
+            m._get_rsa_private_key()[0].public_key(),
+            algorithms=["RS256"],
+            options={"verify_aud": False},
+        )
+        self.assertEqual(id_claims["aud"], "custom-concourse")
+
 
 if __name__ == "__main__":
     unittest.main()
