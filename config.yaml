@@ -20,10 +20,10 @@ options:
     description: Public issuer base URL; auto-derived from unit private address when empty.
   proxy-oidc-client-id:
     type: string
-    default: concourse-ci
+    default: ""
     description: >
-      Default OAuth/OIDC client id (combined as a union with
-      proxy-oidc-clients). Set to "" to disable the default client.
+      Optional single OAuth/OIDC client id (combined as a union with
+      proxy-oidc-clients). Empty by default.
   proxy-oidc-client-secret:
     type: string
     default: ""
@@ -53,7 +53,7 @@ options:
     description: Optional issuer claim override.
   proxy-jwt-audience:
     type: string
-    default: concourse-ci
+    default: lp-api-proxy
     description: Access-token audience claim.
   proxy-jwt-ttl-seconds:
     type: int

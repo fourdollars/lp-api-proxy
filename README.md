@@ -88,7 +88,7 @@ The OIDC `userinfo` response includes:
 | --- | --- |
 | `PROXY_BASE_URL` | Public base URL (default: `http://localhost:3456`). Its origin is included in CORS `allow_origins` (never falling back to `*` when `PROXY_BASE_URL` or `PROXY_ALLOWED_ORIGINS` is set), and `<PROXY_BASE_URL>/example.html` is permitted as a same-origin self-test page. |
 | `PROXY_RSA_PRIVATE_KEY` | RSA private key PEM for RS256 `id_token` signing. |
-| `PROXY_OIDC_CLIENT_ID` | Default OAuth client_id (default: `concourse-ci`; set to `""` to disable the default client). Combined as a union with `PROXY_OIDC_CLIENTS`. |
+| `PROXY_OIDC_CLIENT_ID` | Optional single OAuth client_id (default: `""`). Combined as a union with `PROXY_OIDC_CLIENTS`. At least one client must be configured via `PROXY_OIDC_CLIENT_ID` or `PROXY_OIDC_CLIENTS`. |
 | `PROXY_OIDC_CLIENT_SECRET` | `client_secret` for `PROXY_OIDC_CLIENT_ID`. |
 | `PROXY_OIDC_CLIENTS` | JSON array (`[{"client_id": ..., "client_secret": ...}]`) or map (`{"id": "secret"}`) of additional confidential OIDC clients (combined as a union with `PROXY_OIDC_CLIENT_ID`). |
 | `PROXY_OIDC_CLIENTS_B64` | Base64-encoded JSON array of additional OIDC clients (written by the Juju charm from `proxy-oidc-clients`; takes precedence over `PROXY_OIDC_CLIENTS`). |
@@ -97,7 +97,7 @@ The OIDC `userinfo` response includes:
 | `LP_SIGNATURE_METHOD` | `PLAINTEXT` (default) or `HMAC-SHA1`. |
 | `LP_REQUEST_TIMEOUT_SECONDS` | Timeout in seconds for outbound Launchpad HTTP requests (default: `15`). |
 | `PROXY_JWT_ISSUER` | Issuer claim override (default: `PROXY_BASE_URL`). |
-| `PROXY_JWT_AUDIENCE` | Access-token audience (default: `concourse-ci`). |
+| `PROXY_JWT_AUDIENCE` | Access-token audience (default: `lp-api-proxy`). |
 | `PROXY_JWT_TTL_SECONDS` | Access-token lifetime (default: `2592000`). |
 | `PROXY_CODE_TTL_SECONDS` | Authorization code lifetime (default: `120`). |
 | `LOGIN_SESSION_TTL_SECONDS` | Login session token lifetime (default: `600`). |
@@ -110,6 +110,7 @@ export PROXY_JWT_SECRET='replace-with-long-random-secret'
 export PROXY_JWT_ENCRYPTION_KEY='replace-with-fernet-key'
 export LP_CONSUMER_KEY='lp-api-proxy'
 export PROXY_ALLOWED_ORIGINS='http://localhost:8080'
+export PROXY_OIDC_CLIENT_ID='concourse-ci'
 
 uv run --python 3.13 uvicorn main:app --host 0.0.0.0 --port 3456 --reload
 ```
@@ -159,10 +160,10 @@ juju config -m cci lp-api-proxy \
   proxy-oidc-clients=secret:d1a2b3c4...
 ```
 
-To disable the default `concourse-ci` client and allow only the clients in the
-Juju secret, also set `proxy-oidc-client-id=""` and `proxy-oidc-client-secret=""`.
 Updating the secret via `juju update-secret` triggers the `secret-changed` hook
-and automatically reloads the service.
+and automatically reloads the service. Because `proxy-oidc-client-id` defaults
+to `""`, only the clients defined in `proxy-oidc-clients` are active unless
+`proxy-oidc-client-id` is also configured.
 
 ## Concourse group authorization
 

@@ -48,6 +48,8 @@ class CharmLayoutTest(unittest.TestCase):
             self.assertIn(key, options, f"Missing {key} in config.yaml")
         self.assertEqual(options["proxy-oidc-clients"]["type"], "secret")
         self.assertNotIn("default", options["proxy-oidc-clients"])
+        self.assertEqual(options["proxy-oidc-client-id"]["default"], "")
+        self.assertEqual(options["proxy-jwt-audience"]["default"], "lp-api-proxy")
 
     def test_proxy_options_retired_from_config_yaml(self):
         cfg = yaml.safe_load((REPO_ROOT / "config.yaml").read_text())
@@ -175,7 +177,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
-                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
@@ -255,7 +257,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
-                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
@@ -297,7 +299,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
-                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
@@ -333,7 +335,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
-                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
@@ -395,7 +397,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                     proxy-jwt-secret) echo "" ;;
                     proxy-jwt-encryption-key) echo "" ;;
                     proxy-jwt-issuer) echo "" ;;
-                    proxy-jwt-audience) echo "concourse-ci" ;;
+                    proxy-jwt-audience) echo "lp-api-proxy" ;;
                     proxy-jwt-ttl-seconds) echo "2592000" ;;
                     proxy-code-ttl-seconds) echo "120" ;;
                     login-session-ttl-seconds) echo "600" ;;

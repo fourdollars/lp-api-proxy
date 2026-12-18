@@ -307,14 +307,14 @@ def _oauth1_authorization_header(
 #   PROXY_RSA_PRIVATE_KEY     PEM RSA private key for RS256 id_tokens.
 #                              Generate: openssl genrsa 2048
 #                              Omitting generates an ephemeral key (not for production).
-#   PROXY_OIDC_CLIENT_ID      Default client_id (default: "concourse-ci"; "" disables).
-#   PROXY_OIDC_CLIENT_SECRET  client_secret for default client_id.
+#   PROXY_OIDC_CLIENT_ID      Optional single client_id (default: "").
+#   PROXY_OIDC_CLIENT_SECRET  client_secret for PROXY_OIDC_CLIENT_ID.
 #   PROXY_OIDC_CLIENTS        JSON list/map of additional confidential OIDC clients
 #                              (combined as union with PROXY_OIDC_CLIENT_ID).
 #   PROXY_OIDC_CLIENTS_B64    Base64-encoded JSON list of additional OIDC clients
 #                              (takes precedence over PROXY_OIDC_CLIENTS).
 #   PROXY_JWT_ISSUER          iss claim override (default: PROXY_BASE_URL).
-#   PROXY_JWT_AUDIENCE        aud claim for access tokens (default: "concourse-ci").
+#   PROXY_JWT_AUDIENCE        aud claim for access tokens (default: "lp-api-proxy").
 #   PROXY_JWT_TTL_SECONDS     Access token lifetime (default: 2592000 = 30 days).
 #   PROXY_CODE_TTL_SECONDS    Authorization code lifetime (default: 120 seconds).
 #   LOGIN_SESSION_TTL_SECONDS Login session token lifetime (default: 600 seconds).
@@ -341,7 +341,7 @@ class OidcClientConfig:
 def _load_oidc_clients() -> dict[str, OidcClientConfig]:
     clients: dict[str, OidcClientConfig] = {}
 
-    legacy_id = (os.environ.get("PROXY_OIDC_CLIENT_ID", "concourse-ci") or "").strip()
+    legacy_id = (os.environ.get("PROXY_OIDC_CLIENT_ID", "") or "").strip()
     legacy_secret = os.environ.get("PROXY_OIDC_CLIENT_SECRET") or None
     if legacy_id:
         clients[legacy_id] = OidcClientConfig(
@@ -416,10 +416,6 @@ def _load_oidc_clients() -> dict[str, OidcClientConfig]:
                 is_legacy_default=False,
             )
 
-    if not clients:
-        raise ValueError(
-            "At least one OIDC client must be configured via PROXY_OIDC_CLIENT_ID or PROXY_OIDC_CLIENTS"
-        )
     return clients
 
 
@@ -434,13 +430,13 @@ def _compute_cors_origins() -> list[str]:
 
 
 PROXY_RSA_PRIVATE_KEY_PEM = os.environ.get("PROXY_RSA_PRIVATE_KEY")
-PROXY_OIDC_CLIENT_ID = (os.environ.get("PROXY_OIDC_CLIENT_ID", "concourse-ci") or "").strip()
+PROXY_OIDC_CLIENT_ID = (os.environ.get("PROXY_OIDC_CLIENT_ID", "") or "").strip()
 PROXY_OIDC_CLIENT_SECRET = os.environ.get("PROXY_OIDC_CLIENT_SECRET") or None
 OIDC_CLIENTS = _load_oidc_clients()
 PROXY_JWT_SECRET = os.environ.get("PROXY_JWT_SECRET")
 PROXY_JWT_ENCRYPTION_KEY = os.environ.get("PROXY_JWT_ENCRYPTION_KEY")
 PROXY_JWT_ISSUER = os.environ.get("PROXY_JWT_ISSUER") or PROXY_BASE_URL
-PROXY_JWT_AUDIENCE = os.environ.get("PROXY_JWT_AUDIENCE", "concourse-ci")
+PROXY_JWT_AUDIENCE = os.environ.get("PROXY_JWT_AUDIENCE", "lp-api-proxy")
 PROXY_JWT_TTL_SECONDS = int(os.environ.get("PROXY_JWT_TTL_SECONDS", "2592000"))
 PROXY_CODE_TTL_SECONDS = int(os.environ.get("PROXY_CODE_TTL_SECONDS", "120"))
 LOGIN_SESSION_TTL_SECONDS = int(os.environ.get("LOGIN_SESSION_TTL_SECONDS", "600"))
@@ -907,15 +903,25 @@ def launchpad_jwks():
     return _jwks_document()
 
 
+def _require_oidc_clients() -> dict[str, OidcClientConfig]:
+    if not OIDC_CLIENTS:
+        raise HTTPException(
+            status_code=500,
+            detail="No OIDC clients configured: set PROXY_OIDC_CLIENT_ID or PROXY_OIDC_CLIENTS",
+        )
+    return OIDC_CLIENTS
+
+
 def _resolve_login_client_id(client_id: Optional[str]) -> str:
+    clients = _require_oidc_clients()
     if client_id is not None and client_id != "":
-        if client_id not in OIDC_CLIENTS:
+        if client_id not in clients:
             raise HTTPException(status_code=400, detail="Unknown client_id")
         return client_id
-    if PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in OIDC_CLIENTS:
+    if PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in clients:
         return PROXY_OIDC_CLIENT_ID
-    if len(OIDC_CLIENTS) == 1:
-        return next(iter(OIDC_CLIENTS))
+    if len(clients) == 1:
+        return next(iter(clients))
     raise HTTPException(status_code=400, detail="client_id is required")
 
 
@@ -1147,19 +1153,20 @@ def oauth2_launchpad_token(
     ):
         raise HTTPException(status_code=400, detail="Conflicting client_id values")
 
+    clients = _require_oidc_clients()
     resolved_client_id = (
         basic_client_id if basic_client_id is not None else client_id
     )
     if resolved_client_id is not None and resolved_client_id != "":
         effective_client_id = resolved_client_id
-    elif PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in OIDC_CLIENTS:
+    elif PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in clients:
         effective_client_id = PROXY_OIDC_CLIENT_ID
-    elif len(OIDC_CLIENTS) == 1:
-        effective_client_id = next(iter(OIDC_CLIENTS))
+    elif len(clients) == 1:
+        effective_client_id = next(iter(clients))
     else:
         raise HTTPException(status_code=400, detail="client_id is required")
 
-    client_cfg = OIDC_CLIENTS.get(effective_client_id)
+    client_cfg = clients.get(effective_client_id)
     if client_cfg is None:
         raise HTTPException(status_code=401, detail="Invalid client_id")
 

@@ -76,6 +76,7 @@ class MultiOidcClientsTest(unittest.TestCase):
         # 1. Both PROXY_ALLOWED_ORIGINS and PROXY_BASE_URL unset -> ["*"]
         m = _reload_main({})
         self.assertEqual(m.origins, ["*"])
+        self.assertEqual(m.PROXY_JWT_AUDIENCE, "lp-api-proxy")
 
         # 2. Only PROXY_BASE_URL set -> [origin(PROXY_BASE_URL)], NOT ["*"]
         m = _reload_main({"PROXY_BASE_URL": "https://proxy.example.com/subpath"})
@@ -153,9 +154,25 @@ class MultiOidcClientsTest(unittest.TestCase):
         self.assertTrue(any("overrides" in line for line in cm.output))
 
     def test_load_oidc_clients_validation_errors(self):
-        # Empty union fails
-        with self.assertRaises(ValueError):
-            _reload_main({"PROXY_OIDC_CLIENT_ID": ""})
+        # Empty client registry is allowed at import time and fails closed on endpoints
+        m = _reload_main({"PROXY_ALLOWED_ORIGINS": "https://prod.example.com"})
+        self.assertEqual(m.OIDC_CLIENTS, {})
+        req = _make_request("https://proxy.example.com")
+        with self.assertRaises(m.HTTPException) as ctx:
+            m.oauth2_launchpad_login(
+                request=req,
+                client_id="concourse-ci",
+                redirect_uri="https://prod.example.com/callback",
+            )
+        self.assertEqual(ctx.exception.status_code, 500)
+        with self.assertRaises(m.HTTPException) as ctx:
+            m.oauth2_launchpad_token(
+                grant_type="authorization_code",
+                code="dummy",
+                client_id="concourse-ci",
+                client_secret="foo",
+            )
+        self.assertEqual(ctx.exception.status_code, 500)
 
         # Unsupported keys, missing client_secret, duplicates, invalid JSON/base64 fail
         for bad_env in (
@@ -200,11 +217,30 @@ class MultiOidcClientsTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.status_code, 500)
 
-        # With PROXY_ALLOWED_ORIGINS configured
+        # With PROXY_ALLOWED_ORIGINS configured (no default concourse-ci unless set)
         m = _reload_main(
             {
                 "PROXY_BASE_URL": "https://proxy.example.com",
                 "PROXY_ALLOWED_ORIGINS": "https://prod.example.com,https://stag.example.com",
+                "PROXY_OIDC_CLIENTS": clients_json,
+            }
+        )
+
+        # Default concourse-ci is NOT active when PROXY_OIDC_CLIENT_ID is unset -> 400
+        with self.assertRaises(m.HTTPException) as ctx:
+            m.oauth2_launchpad_login(
+                request=req,
+                client_id="concourse-ci",
+                redirect_uri="https://proxy.example.com/example.html",
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # With PROXY_OIDC_CLIENT_ID also configured
+        m = _reload_main(
+            {
+                "PROXY_BASE_URL": "https://proxy.example.com",
+                "PROXY_ALLOWED_ORIGINS": "https://prod.example.com,https://stag.example.com",
+                "PROXY_OIDC_CLIENT_ID": "concourse-ci",
                 "PROXY_OIDC_CLIENTS": clients_json,
             }
         )

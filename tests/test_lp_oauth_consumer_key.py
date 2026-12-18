@@ -16,7 +16,7 @@ class LpOauthConsumerKeyTest(unittest.TestCase):
         os.environ["PROXY_JWT_SECRET"] = "0123456789abcdef0123456789abcdef"
         os.environ["PROXY_JWT_ENCRYPTION_KEY"] = "uqrbQQAj_ErcRA_DJ0JQcNoeFI-NSBU1MCk9cLI0BZM="
         os.environ.pop("PROXY_BASE_URL", None)
-        os.environ.pop("PROXY_OIDC_CLIENT_ID", None)
+        os.environ["PROXY_OIDC_CLIENT_ID"] = "concourse-ci"
         os.environ.pop("PROXY_OIDC_CLIENT_SECRET", None)
         os.environ.pop("PROXY_OIDC_CLIENTS", None)
         os.environ.pop("PROXY_OIDC_CLIENTS_B64", None)
