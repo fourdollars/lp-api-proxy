@@ -13,23 +13,30 @@ config() {
   config-get "$1"
 }
 
-apply_proxy_env() {
-  local http_proxy https_proxy no_proxy
-  http_proxy="$(config http-proxy)"
-  https_proxy="$(config https-proxy)"
-  no_proxy="$(config no-proxy)"
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
 
-  if [[ -n "${http_proxy}" ]]; then
-    export HTTP_PROXY="${http_proxy}"
-    export http_proxy="${http_proxy}"
+apply_proxy_env() {
+  local juju_http_proxy juju_https_proxy juju_no_proxy
+  juju_http_proxy="$(trim_whitespace "${JUJU_CHARM_HTTP_PROXY:-}")"
+  juju_https_proxy="$(trim_whitespace "${JUJU_CHARM_HTTPS_PROXY:-}")"
+  juju_no_proxy="$(trim_whitespace "${JUJU_CHARM_NO_PROXY:-}")"
+
+  if [[ -n "${juju_http_proxy}" ]]; then
+    export HTTP_PROXY="${juju_http_proxy}"
+    export http_proxy="${juju_http_proxy}"
   fi
-  if [[ -n "${https_proxy}" ]]; then
-    export HTTPS_PROXY="${https_proxy}"
-    export https_proxy="${https_proxy}"
+  if [[ -n "${juju_https_proxy}" ]]; then
+    export HTTPS_PROXY="${juju_https_proxy}"
+    export https_proxy="${juju_https_proxy}"
   fi
-  if [[ -n "${no_proxy}" ]]; then
-    export NO_PROXY="${no_proxy}"
-    export no_proxy="${no_proxy}"
+  if [[ -n "${juju_no_proxy}" ]]; then
+    export NO_PROXY="${juju_no_proxy}"
+    export no_proxy="${juju_no_proxy}"
   fi
 }
 
@@ -135,9 +142,9 @@ write_env_file() {
   session_ttl="$(to_int_string "$(config login-session-ttl-seconds)")"
   allowed_origins="$(config allowed-origins)"
   allow_permission="$(config allow-permission)"
-  http_proxy="$(config http-proxy)"
-  https_proxy="$(config https-proxy)"
-  no_proxy="$(config no-proxy)"
+  http_proxy="$(trim_whitespace "${JUJU_CHARM_HTTP_PROXY:-}")"
+  https_proxy="$(trim_whitespace "${JUJU_CHARM_HTTPS_PROXY:-}")"
+  no_proxy="$(trim_whitespace "${JUJU_CHARM_NO_PROXY:-}")"
 
   if [[ -z "${jwt_secret}" ]]; then
     jwt_secret="${PROXY_JWT_SECRET}"
@@ -159,16 +166,28 @@ PROXY_CODE_TTL_SECONDS=${code_ttl}
 LOGIN_SESSION_TTL_SECONDS=${session_ttl}
 PROXY_ALLOWED_ORIGINS=${allowed_origins}
 LP_ALLOW_PERMISSION=${allow_permission}
-HTTP_PROXY=${http_proxy}
-HTTPS_PROXY=${https_proxy}
-NO_PROXY=${no_proxy}
-http_proxy=${http_proxy}
-https_proxy=${https_proxy}
-no_proxy=${no_proxy}
 LP_CONSUMER_KEY=lp-api-proxy
 LP_CONSUMER_SECRET=
 LP_SIGNATURE_METHOD=PLAINTEXT
 EOF
+  if [[ -n "${http_proxy}" ]]; then
+    cat >>"${ENV_FILE}" <<EOF
+HTTP_PROXY=${http_proxy}
+http_proxy=${http_proxy}
+EOF
+  fi
+  if [[ -n "${https_proxy}" ]]; then
+    cat >>"${ENV_FILE}" <<EOF
+HTTPS_PROXY=${https_proxy}
+https_proxy=${https_proxy}
+EOF
+  fi
+  if [[ -n "${no_proxy}" ]]; then
+    cat >>"${ENV_FILE}" <<EOF
+NO_PROXY=${no_proxy}
+no_proxy=${no_proxy}
+EOF
+  fi
   chmod 600 "${ENV_FILE}"
 }
 

@@ -7,18 +7,6 @@ options:
     type: int
     default: 3456
     description: Listen port for uvicorn.
-  http-proxy:
-    type: string
-    default: ""
-    description: Optional HTTP proxy URL for apt/pip/runtime outbound requests.
-  https-proxy:
-    type: string
-    default: ""
-    description: Optional HTTPS proxy URL for apt/pip/runtime outbound requests.
-  no-proxy:
-    type: string
-    default: ""
-    description: Optional NO_PROXY list (comma-separated hosts/domains/CIDRs).
   allowed-origins:
     type: string
     default: ""
