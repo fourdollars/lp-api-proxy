@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -20,6 +22,7 @@ class CharmLayoutTest(unittest.TestCase):
             "hooks/start",
             "hooks/stop",
             "hooks/config-changed",
+            "hooks/secret-changed",
             "hooks/upgrade-charm",
             "hooks/common.sh",
         ]
@@ -31,13 +34,20 @@ class CharmLayoutTest(unittest.TestCase):
         self.assertIn("name: lp-api-proxy", metadata)
 
     def test_config_has_required_oauth_keys(self):
-        config = (REPO_ROOT / "config.yaml").read_text()
-        self.assertIn("proxy-base-url:", config)
-        self.assertIn("proxy-oidc-client-id:", config)
-        self.assertIn("proxy-oidc-client-secret:", config)
-        self.assertIn("proxy-jwt-secret:", config)
-        self.assertIn("proxy-jwt-encryption-key:", config)
-        self.assertIn("allowed-origins:", config)
+        cfg = yaml.safe_load((REPO_ROOT / "config.yaml").read_text())
+        options = cfg.get("options", {})
+        for key in (
+            "proxy-base-url",
+            "proxy-oidc-client-id",
+            "proxy-oidc-client-secret",
+            "proxy-oidc-clients",
+            "proxy-jwt-secret",
+            "proxy-jwt-encryption-key",
+            "allowed-origins",
+        ):
+            self.assertIn(key, options, f"Missing {key} in config.yaml")
+        self.assertEqual(options["proxy-oidc-clients"]["type"], "secret")
+        self.assertNotIn("default", options["proxy-oidc-clients"])
 
     def test_proxy_options_retired_from_config_yaml(self):
         cfg = yaml.safe_load((REPO_ROOT / "config.yaml").read_text())
@@ -68,7 +78,12 @@ class CharmLayoutTest(unittest.TestCase):
 
 
 class CharmProxyEnvTest(unittest.TestCase):
-    def _run_common(self, script: str, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    def _run_common(
+        self,
+        script: str,
+        env_overrides: dict[str, str] | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "JUJU_CHARM_DIR": str(REPO_ROOT),
@@ -80,7 +95,7 @@ class CharmProxyEnvTest(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            check=True,
+            check=check,
         )
 
     def _parse_env_file(self, path: Path) -> dict[str, str]:
@@ -156,6 +171,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-base-url) echo "" ;;
                 proxy-oidc-client-id) echo "concourse-ci" ;;
                 proxy-oidc-client-secret) echo "" ;;
+                proxy-oidc-clients) echo "" ;;
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
@@ -202,6 +218,197 @@ class CharmProxyEnvTest(unittest.TestCase):
             cleared = self._parse_env_file(env_file)
             for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
                 self.assertNotIn(key, cleared, f"Stale proxy key {key} should be removed")
+
+    def test_write_env_file_resolves_juju_secret_clients_and_clears_when_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            state_file = state_dir / "generated-secrets.env"
+            env_file = tmp_path / "lp-api-proxy.env"
+            secret_payload = json.dumps(
+                {
+                    "client-id-0": "Concourse CI prod",
+                    "client-secret-0": "foo",
+                    "client-id-1": "Concourse CI stag",
+                    "client-secret-1": "bar",
+                    "client-id-2": "",
+                    "client-secret-2": "",
+                }
+            )
+            script_base = f"""
+            source "{REPO_ROOT}/hooks/common.sh"
+            STATE_DIR="{state_dir}"
+            STATE_FILE="{state_file}"
+            ENV_FILE="{env_file}"
+            unit-get() {{ echo "127.0.0.1"; }}
+            status-set() {{ :; }}
+            """
+            with_secret = script_base + f"""
+            config() {{
+              case "$1" in
+                listen-host) echo "0.0.0.0" ;;
+                listen-port) echo "3456" ;;
+                proxy-base-url) echo "https://proxy.example.com" ;;
+                proxy-oidc-client-id) echo "concourse-ci" ;;
+                proxy-oidc-client-secret) echo "legacy-sec" ;;
+                proxy-oidc-clients) echo "secret:abc123" ;;
+                proxy-jwt-secret) echo "" ;;
+                proxy-jwt-encryption-key) echo "" ;;
+                proxy-jwt-issuer) echo "" ;;
+                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-code-ttl-seconds) echo "120" ;;
+                login-session-ttl-seconds) echo "600" ;;
+                allowed-origins) echo "https://prod.example.com,https://stag.example.com" ;;
+                allow-permission) echo "" ;;
+                *) return 1 ;;
+              esac
+            }}
+            secret-get() {{
+              printf '%s\\n' '{secret_payload}'
+            }}
+            write_env_file
+            """
+            self._run_common(with_secret)
+            written = self._parse_env_file(env_file)
+            self.assertEqual(written["PROXY_OIDC_CLIENT_ID"], "concourse-ci")
+            self.assertEqual(written["PROXY_OIDC_CLIENT_SECRET"], "legacy-sec")
+            decoded = json.loads(
+                base64.b64decode(written["PROXY_OIDC_CLIENTS_B64"]).decode("utf-8")
+            )
+            self.assertEqual(
+                decoded,
+                [
+                    {"client_id": "Concourse CI prod", "client_secret": "foo"},
+                    {"client_id": "Concourse CI stag", "client_secret": "bar"},
+                ],
+            )
+
+            # Clearing proxy-oidc-clients removes PROXY_OIDC_CLIENTS_B64 from ENV_FILE.
+            without_secret = script_base + """
+            config() {
+              case "$1" in
+                listen-host) echo "0.0.0.0" ;;
+                listen-port) echo "3456" ;;
+                proxy-base-url) echo "https://proxy.example.com" ;;
+                proxy-oidc-client-id) echo "concourse-ci" ;;
+                proxy-oidc-client-secret) echo "legacy-sec" ;;
+                proxy-oidc-clients) echo "" ;;
+                proxy-jwt-secret) echo "" ;;
+                proxy-jwt-encryption-key) echo "" ;;
+                proxy-jwt-issuer) echo "" ;;
+                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-code-ttl-seconds) echo "120" ;;
+                login-session-ttl-seconds) echo "600" ;;
+                allowed-origins) echo "https://prod.example.com" ;;
+                allow-permission) echo "" ;;
+                *) return 1 ;;
+              esac
+            }
+            write_env_file
+            """
+            self._run_common(without_secret)
+            cleared = self._parse_env_file(env_file)
+            self.assertNotIn("PROXY_OIDC_CLIENTS_B64", cleared)
+
+    def test_secret_errors_fail_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script_template = f"""
+            source "{REPO_ROOT}/hooks/common.sh"
+            STATE_DIR="{tmp_path / 'state'}"
+            STATE_FILE="{tmp_path / 'state' / 'generated-secrets.env'}"
+            ENV_FILE="{tmp_path / 'lp-api-proxy.env'}"
+            unit-get() {{ echo "127.0.0.1"; }}
+            status-set() {{ echo "STATUS:$*"; }}
+            config() {{
+              case "$1" in
+                listen-host) echo "0.0.0.0" ;;
+                listen-port) echo "3456" ;;
+                proxy-base-url) echo "" ;;
+                proxy-oidc-client-id) echo "concourse-ci" ;;
+                proxy-oidc-client-secret) echo "" ;;
+                proxy-oidc-clients) echo "secret:abc123" ;;
+                proxy-jwt-secret) echo "" ;;
+                proxy-jwt-encryption-key) echo "" ;;
+                proxy-jwt-issuer) echo "" ;;
+                proxy-jwt-audience) echo "concourse-ci" ;;
+                proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-code-ttl-seconds) echo "120" ;;
+                login-session-ttl-seconds) echo "600" ;;
+                allowed-origins) echo "https://prod.example.com" ;;
+                allow-permission) echo "" ;;
+                *) return 1 ;;
+              esac
+            }}
+            """
+            # 1. secret-get permission failure exits non-zero with grant-secret hint.
+            fail_grant = self._run_common(
+                script_template + "secret-get() { return 1; }\nwrite_env_file\n",
+                check=False,
+            )
+            self.assertNotEqual(fail_grant.returncode, 0)
+            self.assertIn("grant-secret", fail_grant.stderr)
+
+            # 2. Unknown key (typo like clinet-id-0) fails validation.
+            bad_key = self._run_common(
+                script_template
+                + """secret-get() { echo '{"clinet-id-0":"x","client-secret-0":"y"}'; }\nwrite_env_file\n""",
+                check=False,
+            )
+            self.assertNotEqual(bad_key.returncode, 0)
+            self.assertIn("unsupported secret key", bad_key.stderr)
+
+            # 3. Missing pair (client-id-0 without client-secret-0) fails validation.
+            missing_secret = self._run_common(
+                script_template
+                + """secret-get() { echo '{"client-id-0":"Concourse CI prod"}'; }\nwrite_env_file\n""",
+                check=False,
+            )
+            self.assertNotEqual(missing_secret.returncode, 0)
+            self.assertIn("must both be non-empty", missing_secret.stderr)
+
+    def test_apply_and_restart_blocks_on_invalid_or_empty_allowed_origins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for bad_origins in ("", "*", "https://ci.example.com/path"):
+                script = f"""
+                source "{REPO_ROOT}/hooks/common.sh"
+                STATE_DIR="{tmp_path / 'state'}"
+                STATE_FILE="{tmp_path / 'state' / 'generated-secrets.env'}"
+                ENV_FILE="{tmp_path / 'lp-api-proxy.env'}"
+                SERVICE_FILE="{tmp_path / 'lp-api-proxy.service'}"
+                unit-get() {{ echo "127.0.0.1"; }}
+                systemctl() {{ :; }}
+                open-port() {{ :; }}
+                close-port() {{ :; }}
+                status-set() {{ echo "STATUS:$1:$2"; }}
+                config() {{
+                  case "$1" in
+                    listen-host) echo "0.0.0.0" ;;
+                    listen-port) echo "3456" ;;
+                    proxy-base-url) echo "https://proxy.example.com" ;;
+                    proxy-oidc-client-id) echo "concourse-ci" ;;
+                    proxy-oidc-client-secret) echo "sec" ;;
+                    proxy-oidc-clients) echo "" ;;
+                    proxy-jwt-secret) echo "" ;;
+                    proxy-jwt-encryption-key) echo "" ;;
+                    proxy-jwt-issuer) echo "" ;;
+                    proxy-jwt-audience) echo "concourse-ci" ;;
+                    proxy-jwt-ttl-seconds) echo "2592000" ;;
+                    proxy-code-ttl-seconds) echo "120" ;;
+                    login-session-ttl-seconds) echo "600" ;;
+                    allowed-origins) echo "{bad_origins}" ;;
+                    allow-permission) echo "" ;;
+                    *) return 1 ;;
+                  esac
+                }}
+                apply_and_restart_or_block
+                """
+                proc = self._run_common(script)
+                self.assertIn("STATUS:blocked:", proc.stdout)
+                self.assertFalse((tmp_path / "lp-api-proxy.service").exists())
 
 
 if __name__ == "__main__":

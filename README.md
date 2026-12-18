@@ -80,16 +80,18 @@ The OIDC `userinfo` response includes:
 | --- | --- |
 | `PROXY_JWT_SECRET` | HS256 signing secret for internal/session/access JWTs. |
 | `PROXY_JWT_ENCRYPTION_KEY` | Fernet key for encrypting embedded Launchpad credentials. |
+| `PROXY_ALLOWED_ORIGINS` | Comma-separated origins (`http(s)://host[:port]`) used for CORS allowlist and enforced `/oauth2/login` `redirect_uri` origin checks (for example `http://ci.internal:8080,https://ci.example.com`). Wildcards (`*`) and empty values are rejected on `/oauth2/login`. |
 
 ## Optional environment variables
 
 | Variable | Description |
 | --- | --- |
-| `PROXY_BASE_URL` | Public base URL (default: `http://localhost:3456`). |
-| `PROXY_ALLOWED_ORIGINS` | Comma-separated origins used for CORS allowlist and enforced `/oauth2/login` `redirect_uri` origin checks. Empty means allow all origins (for example `http://ci.internal:8080,https://ci.example.com`). |
+| `PROXY_BASE_URL` | Public base URL (default: `http://localhost:3456`). Its origin is included in CORS `allow_origins` (never falling back to `*` when `PROXY_BASE_URL` or `PROXY_ALLOWED_ORIGINS` is set), and `<PROXY_BASE_URL>/example.html` is permitted as a same-origin self-test page. |
 | `PROXY_RSA_PRIVATE_KEY` | RSA private key PEM for RS256 `id_token` signing. |
-| `PROXY_OIDC_CLIENT_ID` | Expected OAuth client_id (default: `concourse-ci`). |
-| `PROXY_OIDC_CLIENT_SECRET` | If set, `/oauth2/token` requires matching client_secret. |
+| `PROXY_OIDC_CLIENT_ID` | Default OAuth client_id (default: `concourse-ci`; set to `""` to disable the default client). Combined as a union with `PROXY_OIDC_CLIENTS`. |
+| `PROXY_OIDC_CLIENT_SECRET` | `client_secret` for `PROXY_OIDC_CLIENT_ID`. |
+| `PROXY_OIDC_CLIENTS` | JSON array (`[{"client_id": ..., "client_secret": ...}]`) or map (`{"id": "secret"}`) of additional confidential OIDC clients (combined as a union with `PROXY_OIDC_CLIENT_ID`). |
+| `PROXY_OIDC_CLIENTS_B64` | Base64-encoded JSON array of additional OIDC clients (written by the Juju charm from `proxy-oidc-clients`; takes precedence over `PROXY_OIDC_CLIENTS`). |
 | `LP_CONSUMER_KEY` | Launchpad OAuth 1.0a consumer key (default: `lp-api-proxy`). |
 | `LP_CONSUMER_SECRET` | Launchpad consumer secret (typically empty for Launchpad). |
 | `LP_SIGNATURE_METHOD` | `PLAINTEXT` (default) or `HMAC-SHA1`. |
@@ -138,6 +140,29 @@ juju config -m cci lp-api-proxy \
 
 For public access from other hosts, set `proxy-base-url` to a reachable unit URL
 (for example `http://<unit-ip>:3456`) instead of `localhost`.
+
+### Multiple OIDC clients with Juju secrets (Juju 3.3+)
+
+You can register additional confidential OIDC clients using a Juju secret. The
+effective OIDC clients are the **union** of `(proxy-oidc-client-id,
+proxy-oidc-client-secret)` and `proxy-oidc-clients`:
+
+```bash
+juju add-secret lp-oidc-clients \
+  client-id-0="Concourse CI prod" client-secret-0="foo" \
+  client-id-1="Concourse CI stag" client-secret-1="bar"
+# Outputs e.g. secret:d1a2b3c4...
+
+juju grant-secret lp-oidc-clients lp-api-proxy
+juju config -m cci lp-api-proxy \
+  allowed-origins=https://prod.example.com,https://stag.example.com \
+  proxy-oidc-clients=secret:d1a2b3c4...
+```
+
+To disable the default `concourse-ci` client and allow only the clients in the
+Juju secret, also set `proxy-oidc-client-id=""` and `proxy-oidc-client-secret=""`.
+Updating the secret via `juju update-secret` triggers the `secret-changed` hook
+and automatically reloads the service.
 
 ## Concourse group authorization
 

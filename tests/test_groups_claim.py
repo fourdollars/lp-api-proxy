@@ -20,11 +20,24 @@ class _FakeResponse:
 class GroupsClaimTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._saved_env = dict(os.environ)
         os.environ["PROXY_JWT_SECRET"] = "0123456789abcdef0123456789abcdef"
         os.environ["PROXY_JWT_ENCRYPTION_KEY"] = "uqrbQQAj_ErcRA_DJ0JQcNoeFI-NSBU1MCk9cLI0BZM="
+        os.environ["PROXY_OIDC_CLIENT_ID"] = "concourse-ci"
+        os.environ["PROXY_OIDC_CLIENT_SECRET"] = "test-client-secret"
+        os.environ.pop("PROXY_OIDC_CLIENTS", None)
+        os.environ.pop("PROXY_OIDC_CLIENTS_B64", None)
         import main as main_module
 
         cls.main = importlib.reload(main_module)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.clear()
+        os.environ.update(cls._saved_env)
+        import main as main_module
+
+        importlib.reload(main_module)
 
     def test_userinfo_returns_groups_claim(self):
         token = self.main._sign_jwt(
@@ -383,7 +396,7 @@ class GroupsClaimTest(unittest.TestCase):
             code=code,
             redirect_uri="http://localhost:8080/callback",
             client_id=self.main.PROXY_OIDC_CLIENT_ID,
-            client_secret=None,
+            client_secret="test-client-secret",
             code_verifier="verifier",
         )
 
@@ -489,7 +502,7 @@ class GroupsClaimTest(unittest.TestCase):
             code=code,
             redirect_uri="https://concourse.example.com/sky/issuer/callback",
             client_id=self.main.PROXY_OIDC_CLIENT_ID,
-            client_secret=None,
+            client_secret="test-client-secret",
             code_verifier="verifier",
         )
         self.assertLess(len(token_resp["id_token"]), 4096)

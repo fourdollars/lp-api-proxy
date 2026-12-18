@@ -10,7 +10,10 @@ options:
   allowed-origins:
     type: string
     default: ""
-    description: Comma-separated origins used for CORS allowlist and enforced redirect_uri origin checks in /oauth2/login. Empty means allow all origins.
+    description: >
+      Required comma-separated origins (http(s)://host[:port]) used for CORS
+      allowlist and enforced redirect_uri origin checks in /oauth2/login.
+      Wildcards (*) and empty values are not permitted.
   proxy-base-url:
     type: string
     default: ""
@@ -18,11 +21,20 @@ options:
   proxy-oidc-client-id:
     type: string
     default: concourse-ci
-    description: Expected OAuth/OIDC client id.
+    description: >
+      Default OAuth/OIDC client id (combined as a union with
+      proxy-oidc-clients). Set to "" to disable the default client.
   proxy-oidc-client-secret:
     type: string
     default: ""
-    description: Optional OAuth/OIDC client secret for confidential clients.
+    description: Optional OAuth/OIDC client secret for proxy-oidc-client-id.
+  proxy-oidc-clients:
+    type: secret
+    description: >
+      Optional Juju secret URI (secret:...) defining additional confidential
+      OIDC clients (combined as a union with proxy-oidc-client-id/secret).
+      The secret must contain paired client-id-<N> and client-secret-<N> keys
+      (for example: client-id-0="Concourse CI prod" client-secret-0="...").
   proxy-jwt-secret:
     type: string
     default: ""

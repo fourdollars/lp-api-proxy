@@ -6,11 +6,20 @@ import unittest
 class EmailClaimTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._saved_env = dict(os.environ)
         os.environ["PROXY_JWT_SECRET"] = "0123456789abcdef0123456789abcdef"
         os.environ["PROXY_JWT_ENCRYPTION_KEY"] = "uqrbQQAj_ErcRA_DJ0JQcNoeFI-NSBU1MCk9cLI0BZM="
         import main as main_module
 
         cls.main = importlib.reload(main_module)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.clear()
+        os.environ.update(cls._saved_env)
+        import main as main_module
+
+        importlib.reload(main_module)
 
     def test_extract_preferred_email_from_me_payload(self):
         email = self.main._lp_extract_preferred_email(

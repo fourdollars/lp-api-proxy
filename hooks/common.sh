@@ -129,10 +129,24 @@ write_env_file() {
   listen_port="$(to_int_string "$(config listen-port)")"
   base_url="$(effective_base_url)"
 
-  local client_id client_secret jwt_secret jwt_key jwt_issuer jwt_aud jwt_ttl code_ttl session_ttl allowed_origins allow_permission
+  local client_id client_secret oidc_clients_secret oidc_clients_b64
+  local jwt_secret jwt_key jwt_issuer jwt_aud jwt_ttl code_ttl session_ttl allowed_origins allow_permission
   local http_proxy https_proxy no_proxy
   client_id="$(config proxy-oidc-client-id)"
   client_secret="$(config proxy-oidc-client-secret)"
+  oidc_clients_secret="$(config proxy-oidc-clients)"
+  oidc_clients_b64=""
+  if [[ -n "${oidc_clients_secret}" ]]; then
+    local secret_json
+    if ! secret_json="$(secret-get --refresh --format=json "${oidc_clients_secret}")"; then
+      echo "ERROR: Failed to read Juju secret '${oidc_clients_secret}'. Ensure 'juju grant-secret <secret> <app>' was run." >&2
+      return 1
+    fi
+    if ! oidc_clients_b64="$(resolve_oidc_clients_b64 "${secret_json}")"; then
+      status-set blocked "Invalid proxy-oidc-clients secret format" || true
+      return 1
+    fi
+  fi
   jwt_secret="$(config proxy-jwt-secret)"
   jwt_key="$(config proxy-jwt-encryption-key)"
   jwt_issuer="$(config proxy-jwt-issuer)"
@@ -170,6 +184,11 @@ LP_CONSUMER_KEY=lp-api-proxy
 LP_CONSUMER_SECRET=
 LP_SIGNATURE_METHOD=PLAINTEXT
 EOF
+  if [[ -n "${oidc_clients_b64}" ]]; then
+    cat >>"${ENV_FILE}" <<EOF
+PROXY_OIDC_CLIENTS_B64=${oidc_clients_b64}
+EOF
+  fi
   if [[ -n "${http_proxy}" ]]; then
     cat >>"${ENV_FILE}" <<EOF
 HTTP_PROXY=${http_proxy}
@@ -189,6 +208,136 @@ no_proxy=${no_proxy}
 EOF
   fi
   chmod 600 "${ENV_FILE}"
+}
+
+resolve_oidc_clients_b64() {
+  python3 - "$1" <<'PY'
+import base64
+import json
+import re
+import sys
+
+raw = sys.argv[1]
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError as exc:
+    print(f"ERROR: secret-get did not return valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    print("ERROR: Juju secret content must be a key-value mapping", file=sys.stderr)
+    sys.exit(1)
+
+pattern = re.compile(r"^client-(id|secret)-(\d+)$")
+slots = {}
+for key, value in data.items():
+    match = pattern.match(str(key))
+    if not match:
+        print(
+            f"ERROR: unsupported secret key {key!r}; expected client-id-<N> and client-secret-<N>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    kind, idx_str = match.group(1), match.group(2)
+    idx = int(idx_str)
+    slots.setdefault(idx, {})[kind] = "" if value is None else str(value)
+
+entries = []
+seen_ids = set()
+for idx in sorted(slots):
+    slot = slots[idx]
+    cid = slot.get("id", "")
+    csec = slot.get("secret", "")
+    if not cid.strip() and not csec:
+        continue
+    if not cid.strip() or not csec:
+        print(
+            f"ERROR: client-id-{idx} and client-secret-{idx} must both be non-empty",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if cid in seen_ids:
+        print(
+            f"ERROR: duplicate client_id {cid!r} in proxy-oidc-clients secret",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    seen_ids.add(cid)
+    entries.append({"client_id": cid, "client_secret": csec})
+
+if not entries:
+    print(
+        "ERROR: proxy-oidc-clients secret must define at least one client-id-<N>/client-secret-<N> pair",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+compact = json.dumps(entries, ensure_ascii=True, separators=(",", ":"))
+print(base64.b64encode(compact.encode("utf-8")).decode("ascii"))
+PY
+}
+
+validate_charm_config() {
+  local allowed_origins client_id oidc_clients_secret
+  allowed_origins="$(config allowed-origins)"
+  client_id="$(config proxy-oidc-client-id)"
+  oidc_clients_secret="$(config proxy-oidc-clients)"
+  python3 - "${allowed_origins}" "${client_id}" "${oidc_clients_secret}" <<'PY'
+import sys
+import urllib.parse
+
+allowed_origins_raw, client_id_raw, oidc_clients_secret = sys.argv[1:4]
+
+origins = []
+for item in allowed_origins_raw.split(","):
+    text = item.strip()
+    if not text:
+        continue
+    if text == "*":
+        print("ERROR: wildcard '*' is not permitted in allowed-origins", file=sys.stderr)
+        sys.exit(1)
+    parsed = urllib.parse.urlsplit(text)
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        print(
+            f"ERROR: invalid allowed-origins entry {text!r}: expected http(s)://host[:port]",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    origins.append(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+
+if not origins:
+    print("ERROR: allowed-origins must be configured", file=sys.stderr)
+    sys.exit(1)
+
+if not client_id_raw.strip() and not oidc_clients_secret.strip():
+    print(
+        "ERROR: at least one OIDC client must be configured via proxy-oidc-client-id or proxy-oidc-clients",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+}
+
+apply_and_restart_or_block() {
+  write_env_file
+  local validation_msg
+  if ! validation_msg="$(validate_charm_config 2>&1)"; then
+    echo "${validation_msg}" >&2
+    stop_service
+    status-set blocked "${validation_msg#ERROR: }"
+    return 0
+  fi
+  write_service_file
+  reload_and_restart_service
+  status-set active "lp-api-proxy ready at $(effective_base_url)"
 }
 
 write_service_file() {

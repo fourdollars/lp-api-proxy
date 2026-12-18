@@ -9,6 +9,7 @@ from fastapi.responses import (
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 # from starlette.middleware.base import BaseHTTPMiddleware
+from dataclasses import dataclass
 from typing import Annotated, Optional, Union
 import base64
 import hashlib
@@ -58,11 +59,47 @@ LP_ALLOW_PERMISSION = [
     for item in os.environ.get("LP_ALLOW_PERMISSION", "").split(",")
     if item.strip()
 ]
-PROXY_ALLOWED_ORIGINS = [
-    item.strip().lower().rstrip("/")
-    for item in os.environ.get("PROXY_ALLOWED_ORIGINS", "").split(",")
-    if item.strip()
-]
+def _validate_allowed_origin(origin_text):
+    raw = (origin_text or "").strip()
+    if not raw or raw == "*":
+        raise ValueError(
+            f"Invalid PROXY_ALLOWED_ORIGINS entry {origin_text!r}: expected http(s)://host[:port]"
+        )
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid PROXY_ALLOWED_ORIGINS entry {origin_text!r}: {exc}"
+        ) from exc
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"Invalid PROXY_ALLOWED_ORIGINS entry {origin_text!r}: expected http(s)://host[:port]"
+        )
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _parse_allowed_origins(raw_value):
+    origins_list = []
+    for item in (raw_value or "").split(","):
+        if not item.strip():
+            continue
+        normalized = _validate_allowed_origin(item)
+        if normalized not in origins_list:
+            origins_list.append(normalized)
+    return origins_list
+
+
+PROXY_ALLOWED_ORIGINS = _parse_allowed_origins(
+    os.environ.get("PROXY_ALLOWED_ORIGINS", "")
+)
 MAX_CONSUMER_KEY_LENGTH = 255
 
 
@@ -82,6 +119,32 @@ def _origin_from_redirect_uri(redirect_uri):
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
+def _is_example_html_redirect_uri(redirect_uri, request: Request = None):
+    if not redirect_uri:
+        return False
+    base = effective_base_url(request)
+    if not base:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(redirect_uri)
+        base_parsed = urllib.parse.urlsplit(base)
+    except ValueError:
+        return False
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    expected_path = f"{base_parsed.path.rstrip('/')}/example.html"
+    return (
+        parsed.scheme.lower() == base_parsed.scheme.lower()
+        and parsed.netloc.lower() == base_parsed.netloc.lower()
+        and parsed.path == expected_path
+    )
+
+
 def _normalize_consumer_key(value):
     text = (value or "").replace("\r", " ").replace("\n", " ").strip()
     text = re.sub(r"\s+", " ", text)
@@ -99,15 +162,20 @@ def _dynamic_consumer_key(client_id, redirect_uri):
     return _normalize_consumer_key(f"{base} ({origin})")
 
 
-def _require_allowed_origin(redirect_uri):
-    origin = _origin_from_redirect_uri(redirect_uri)
+def _require_allowed_origin(redirect_uri, request: Request = None):
     if not PROXY_ALLOWED_ORIGINS:
-        return origin
+        raise HTTPException(
+            status_code=500,
+            detail="PROXY_ALLOWED_ORIGINS is required",
+        )
+    origin = _origin_from_redirect_uri(redirect_uri)
     if not origin:
         raise HTTPException(
             status_code=400,
             detail="redirect_uri with an absolute origin is required",
         )
+    if _is_example_html_redirect_uri(redirect_uri, request):
+        return origin
     if origin.lower().rstrip("/") not in PROXY_ALLOWED_ORIGINS:
         raise HTTPException(
             status_code=403,
@@ -233,14 +301,18 @@ def _oauth1_authorization_header(
 #
 # Optional:
 #   PROXY_BASE_URL            Public base URL (default: http://localhost:3456).
-#   PROXY_ALLOWED_ORIGINS     Comma-separated redirect_uri origins allowed for:
+#   PROXY_ALLOWED_ORIGINS     Required comma-separated redirect_uri origins allowed for:
 #                              1) CORS allow_origins
 #                              2) dynamic Launchpad oauth_consumer_key naming
 #   PROXY_RSA_PRIVATE_KEY     PEM RSA private key for RS256 id_tokens.
 #                              Generate: openssl genrsa 2048
 #                              Omitting generates an ephemeral key (not for production).
-#   PROXY_OIDC_CLIENT_ID      client_id Concourse uses (default: "concourse-ci").
-#   PROXY_OIDC_CLIENT_SECRET  client_secret for token endpoint (confidential clients).
+#   PROXY_OIDC_CLIENT_ID      Default client_id (default: "concourse-ci"; "" disables).
+#   PROXY_OIDC_CLIENT_SECRET  client_secret for default client_id.
+#   PROXY_OIDC_CLIENTS        JSON list/map of additional confidential OIDC clients
+#                              (combined as union with PROXY_OIDC_CLIENT_ID).
+#   PROXY_OIDC_CLIENTS_B64    Base64-encoded JSON list of additional OIDC clients
+#                              (takes precedence over PROXY_OIDC_CLIENTS).
 #   PROXY_JWT_ISSUER          iss claim override (default: PROXY_BASE_URL).
 #   PROXY_JWT_AUDIENCE        aud claim for access tokens (default: "concourse-ci").
 #   PROXY_JWT_TTL_SECONDS     Access token lifetime (default: 2592000 = 30 days).
@@ -258,9 +330,113 @@ def effective_base_url(request: Request = None) -> str:
         return str(request.base_url).rstrip("/")
     return "http://localhost:3456"
 
+
+@dataclass(frozen=True)
+class OidcClientConfig:
+    client_id: str
+    client_secret: Optional[str]
+    is_legacy_default: bool = False
+
+
+def _load_oidc_clients() -> dict[str, OidcClientConfig]:
+    clients: dict[str, OidcClientConfig] = {}
+
+    legacy_id = (os.environ.get("PROXY_OIDC_CLIENT_ID", "concourse-ci") or "").strip()
+    legacy_secret = os.environ.get("PROXY_OIDC_CLIENT_SECRET") or None
+    if legacy_id:
+        clients[legacy_id] = OidcClientConfig(
+            client_id=legacy_id,
+            client_secret=legacy_secret,
+            is_legacy_default=True,
+        )
+
+    raw_b64 = (os.environ.get("PROXY_OIDC_CLIENTS_B64", "") or "").strip()
+    if raw_b64:
+        try:
+            raw_json = base64.b64decode(raw_b64.encode("ascii"), validate=True).decode(
+                "utf-8"
+            )
+        except Exception as exc:
+            raise ValueError(f"Invalid PROXY_OIDC_CLIENTS_B64: {exc}") from exc
+    else:
+        raw_json = (os.environ.get("PROXY_OIDC_CLIENTS", "") or "").strip()
+
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid PROXY_OIDC_CLIENTS JSON: {exc}") from exc
+
+        if isinstance(parsed, dict):
+            entries = [
+                {"client_id": cid, "client_secret": secret}
+                for cid, secret in parsed.items()
+            ]
+        elif isinstance(parsed, list):
+            entries = parsed
+        else:
+            raise ValueError(
+                "PROXY_OIDC_CLIENTS must be a JSON array or {client_id: client_secret} object"
+            )
+
+        seen_multi_ids: set[str] = set()
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"PROXY_OIDC_CLIENTS[{idx}] must be an object with client_id and client_secret"
+                )
+            unknown_keys = set(entry.keys()) - {"client_id", "client_secret"}
+            if unknown_keys:
+                raise ValueError(
+                    f"PROXY_OIDC_CLIENTS[{idx}] contains unsupported keys: {sorted(unknown_keys)}"
+                )
+            cid = entry.get("client_id")
+            csecret = entry.get("client_secret")
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError(
+                    f"PROXY_OIDC_CLIENTS[{idx}].client_id must be a non-empty string"
+                )
+            if not isinstance(csecret, str) or not csecret:
+                raise ValueError(
+                    f"PROXY_OIDC_CLIENTS[{idx}] ({cid!r}) must define a non-empty client_secret"
+                )
+            if cid in seen_multi_ids:
+                raise ValueError(
+                    f"Duplicate client_id {cid!r} in PROXY_OIDC_CLIENTS"
+                )
+            seen_multi_ids.add(cid)
+            if cid in clients:
+                logger.warning(
+                    "OIDC client %r from PROXY_OIDC_CLIENTS overrides PROXY_OIDC_CLIENT_ID",
+                    cid,
+                )
+            clients[cid] = OidcClientConfig(
+                client_id=cid,
+                client_secret=csecret,
+                is_legacy_default=False,
+            )
+
+    if not clients:
+        raise ValueError(
+            "At least one OIDC client must be configured via PROXY_OIDC_CLIENT_ID or PROXY_OIDC_CLIENTS"
+        )
+    return clients
+
+
+def _compute_cors_origins() -> list[str]:
+    base_origin = _origin_from_redirect_uri(PROXY_BASE_URL) if PROXY_BASE_URL else None
+    if PROXY_ALLOWED_ORIGINS or base_origin:
+        combined = list(PROXY_ALLOWED_ORIGINS)
+        if base_origin and base_origin not in combined:
+            combined.append(base_origin)
+        return combined
+    return ["*"]
+
+
 PROXY_RSA_PRIVATE_KEY_PEM = os.environ.get("PROXY_RSA_PRIVATE_KEY")
-PROXY_OIDC_CLIENT_ID = os.environ.get("PROXY_OIDC_CLIENT_ID", "concourse-ci")
-PROXY_OIDC_CLIENT_SECRET = os.environ.get("PROXY_OIDC_CLIENT_SECRET")
+PROXY_OIDC_CLIENT_ID = (os.environ.get("PROXY_OIDC_CLIENT_ID", "concourse-ci") or "").strip()
+PROXY_OIDC_CLIENT_SECRET = os.environ.get("PROXY_OIDC_CLIENT_SECRET") or None
+OIDC_CLIENTS = _load_oidc_clients()
 PROXY_JWT_SECRET = os.environ.get("PROXY_JWT_SECRET")
 PROXY_JWT_ENCRYPTION_KEY = os.environ.get("PROXY_JWT_ENCRYPTION_KEY")
 PROXY_JWT_ISSUER = os.environ.get("PROXY_JWT_ISSUER") or PROXY_BASE_URL
@@ -585,7 +761,7 @@ app = FastAPI(
     # root_path='/lp-api',
 )
 
-origins = PROXY_ALLOWED_ORIGINS if PROXY_ALLOWED_ORIGINS else ["*"]
+origins = _compute_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
@@ -702,7 +878,11 @@ def oidc_provider_discovery(request: Request = None):
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "scopes_supported": ["openid", "profile", "email"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post", "none"],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_post",
+            "client_secret_basic",
+            "none",
+        ],
         "claims_supported": [
             "sub",
             "username",
@@ -727,6 +907,18 @@ def launchpad_jwks():
     return _jwks_document()
 
 
+def _resolve_login_client_id(client_id: Optional[str]) -> str:
+    if client_id is not None and client_id != "":
+        if client_id not in OIDC_CLIENTS:
+            raise HTTPException(status_code=400, detail="Unknown client_id")
+        return client_id
+    if PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in OIDC_CLIENTS:
+        return PROXY_OIDC_CLIENT_ID
+    if len(OIDC_CLIENTS) == 1:
+        return next(iter(OIDC_CLIENTS))
+    raise HTTPException(status_code=400, detail="client_id is required")
+
+
 @app.get("/oauth2/login")
 def oauth2_launchpad_login(
     request: Request,
@@ -744,8 +936,9 @@ def oauth2_launchpad_login(
     OAuth 1.0a consumer; callers only need to speak standard OIDC."""
     _require_jwt_secret()
     _fernet()
-    _require_allowed_origin(redirect_uri)
-    oauth_consumer_key = _dynamic_consumer_key(client_id, redirect_uri)
+    effective_client_id = _resolve_login_client_id(client_id)
+    _require_allowed_origin(redirect_uri, request)
+    oauth_consumer_key = _dynamic_consumer_key(effective_client_id, redirect_uri)
 
     request_token_data = _oauth1_params(
         oauth_consumer_key,
@@ -781,7 +974,7 @@ def oauth2_launchpad_login(
             "req_token": req_token,
             "req_token_secret": req_token_secret,
             "oauth_consumer_key": oauth_consumer_key,
-            "client_id": client_id or PROXY_OIDC_CLIENT_ID,
+            "client_id": effective_client_id,
             "redirect_uri": redirect_uri,
             "state": state,
             "nonce": nonce,
@@ -895,6 +1088,28 @@ def oauth2_launchpad_callback(
     return JSONResponse({"code": code})
 
 
+def _parse_basic_client_credentials(
+    authorization: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    if not authorization or not authorization.lower().startswith("basic "):
+        return None, None
+    encoded = authorization[6:].strip()
+    if not encoded:
+        raise HTTPException(status_code=401, detail="Invalid Basic authorization header")
+    try:
+        decoded = base64.b64decode(encoded.encode("ascii"), validate=True).decode(
+            "utf-8"
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid Basic authorization header"
+        ) from exc
+    if ":" not in decoded:
+        raise HTTPException(status_code=401, detail="Invalid Basic authorization header")
+    raw_id, raw_secret = decoded.split(":", 1)
+    return urllib.parse.unquote(raw_id), urllib.parse.unquote(raw_secret)
+
+
 @app.post("/oauth2/token", response_class=JSONResponse)
 def oauth2_launchpad_token(
     grant_type: Annotated[str, Form()],
@@ -903,6 +1118,7 @@ def oauth2_launchpad_token(
     client_id: Annotated[Optional[str], Form()] = None,
     client_secret: Annotated[Optional[str], Form()] = None,
     code_verifier: Annotated[Optional[str], Form()] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
 ):
     """OIDC token endpoint. Concourse calls this (server-to-server) to
     exchange the authorization code for id_token + access_token."""
@@ -913,17 +1129,43 @@ def oauth2_launchpad_token(
     if not code:
         raise HTTPException(status_code=400, detail="code is required")
 
-    # Authenticate the client
-    effective_client_id = client_id or PROXY_OIDC_CLIENT_ID
-    if client_secret is not None:
-        if not PROXY_OIDC_CLIENT_SECRET or client_secret != PROXY_OIDC_CLIENT_SECRET:
-            raise HTTPException(status_code=401, detail="Invalid client_secret")
-    elif not code_verifier:
-        # If no client_secret is supplied, require PKCE.
+    if not isinstance(authorization, str):
+        authorization = None
+
+    basic_client_id, basic_client_secret = _parse_basic_client_credentials(
+        authorization
+    )
+    if basic_client_secret is not None and client_secret is not None:
         raise HTTPException(
-            status_code=401,
-            detail="Either a valid client_secret or a code_verifier must be provided",
+            status_code=400,
+            detail="Multiple client authentication methods are not supported",
         )
+    if (
+        basic_client_id is not None
+        and client_id is not None
+        and basic_client_id != client_id
+    ):
+        raise HTTPException(status_code=400, detail="Conflicting client_id values")
+
+    resolved_client_id = (
+        basic_client_id if basic_client_id is not None else client_id
+    )
+    if resolved_client_id is not None and resolved_client_id != "":
+        effective_client_id = resolved_client_id
+    elif PROXY_OIDC_CLIENT_ID and PROXY_OIDC_CLIENT_ID in OIDC_CLIENTS:
+        effective_client_id = PROXY_OIDC_CLIENT_ID
+    elif len(OIDC_CLIENTS) == 1:
+        effective_client_id = next(iter(OIDC_CLIENTS))
+    else:
+        raise HTTPException(status_code=400, detail="client_id is required")
+
+    client_cfg = OIDC_CLIENTS.get(effective_client_id)
+    if client_cfg is None:
+        raise HTTPException(status_code=401, detail="Invalid client_id")
+
+    provided_secret = (
+        basic_client_secret if basic_client_secret is not None else client_secret
+    )
 
     code_claims = _verify_jwt(code)
     if code_claims.get("typ") != "lp-code":
@@ -935,15 +1177,36 @@ def oauth2_launchpad_token(
     if code_claims.get("redirect_uri") and code_claims["redirect_uri"] != redirect_uri:
         raise HTTPException(status_code=400, detail="redirect_uri mismatch")
 
+    # Authenticate the client
+    if provided_secret is not None:
+        if not client_cfg.client_secret or not secrets.compare_digest(
+            provided_secret, client_cfg.client_secret
+        ):
+            raise HTTPException(status_code=401, detail="Invalid client_secret")
+    else:
+        # PKCE without client_secret is permitted only for the default legacy
+        # client serving the same-origin <PROXY_BASE_URL>/example.html test page.
+        effective_redirect = redirect_uri or code_claims.get("redirect_uri")
+        is_same_origin_example = (
+            client_cfg.is_legacy_default
+            and _is_example_html_redirect_uri(effective_redirect)
+            and _is_example_html_redirect_uri(code_claims.get("redirect_uri"))
+            and bool(code_claims.get("code_challenge"))
+        )
+        if not is_same_origin_example or not code_verifier:
+            raise HTTPException(
+                status_code=401,
+                detail="client_secret is required",
+            )
+
     # Verify PKCE if code_challenge was stored
     if code_claims.get("code_challenge"):
         if not code_verifier:
             raise HTTPException(
                 status_code=400, detail="code_verifier required (PKCE)"
             )
-        import hashlib as _hl
         digest = base64.urlsafe_b64encode(
-            _hl.sha256(code_verifier.encode()).digest()
+            hashlib.sha256(code_verifier.encode()).digest()
         ).rstrip(b"=").decode()
         if digest != code_claims["code_challenge"]:
             raise HTTPException(status_code=400, detail="code_verifier mismatch")
@@ -951,7 +1214,7 @@ def oauth2_launchpad_token(
     user = code_claims["user"]
     groups = user.get("groups", [])
     now = int(time.time())
-    oauth_consumer_key = code_claims.get("oauth_consumer_key", PROXY_OIDC_CLIENT_ID)
+    oauth_consumer_key = code_claims.get("oauth_consumer_key") or effective_client_id
 
     id_token = _sign_id_token(
         {
