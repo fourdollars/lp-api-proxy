@@ -88,6 +88,7 @@ The OIDC `userinfo` response includes:
 | --- | --- |
 | `PROXY_BASE_URL` | Public base URL (default: `http://localhost:3456`). Its origin is included in CORS `allow_origins` (never falling back to `*` when `PROXY_BASE_URL` or `PROXY_ALLOWED_ORIGINS` is set), and `<PROXY_BASE_URL>/example.html` is permitted as a same-origin self-test page. |
 | `PROXY_RSA_PRIVATE_KEY` | RSA private key PEM for RS256 `id_token` signing. |
+| `PROXY_RSA_PRIVATE_KEY_B64` | Base64-encoded RSA private key PEM (written by the Juju charm from `proxy-rsa-private-key` or auto-generated and persisted; takes precedence over `PROXY_RSA_PRIVATE_KEY`). |
 | `PROXY_OIDC_CLIENT_ID` | Optional single OAuth client_id (default: `""`). Combined as a union with `PROXY_OIDC_CLIENTS`. At least one client must be configured via `PROXY_OIDC_CLIENT_ID` or `PROXY_OIDC_CLIENTS`. |
 | `PROXY_OIDC_CLIENT_SECRET` | `client_secret` for `PROXY_OIDC_CLIENT_ID`. |
 | `PROXY_OIDC_CLIENTS` | JSON array (`[{"client_id": ..., "client_secret": ...}]`) or map (`{"id": "secret"}`) of additional confidential OIDC clients (combined as a union with `PROXY_OIDC_CLIENT_ID`). |
@@ -98,7 +99,8 @@ The OIDC `userinfo` response includes:
 | `LP_REQUEST_TIMEOUT_SECONDS` | Timeout in seconds for outbound Launchpad HTTP requests (default: `15`). |
 | `PROXY_JWT_ISSUER` | Issuer claim override (default: `PROXY_BASE_URL`). |
 | `PROXY_JWT_AUDIENCE` | Access-token audience (default: `lp-api-proxy`). |
-| `PROXY_JWT_TTL_SECONDS` | Access-token lifetime (default: `2592000`). |
+| `PROXY_JWT_TTL_SECONDS` | Access-token lifetime (default: `2592000`). When using `refresh_token`, you may lower this (for example `3600`). |
+| `PROXY_REFRESH_TTL_SECONDS` | Refresh-token lifetime (default: `2592000`). |
 | `PROXY_CODE_TTL_SECONDS` | Authorization code lifetime (default: `120`). |
 | `LOGIN_SESSION_TTL_SECONDS` | Login session token lifetime (default: `600`). |
 
@@ -175,3 +177,38 @@ CONCOURSE_MAIN_TEAM_OAUTH_GROUP=my-group
 
 Because `userinfo.groups` contains Launchpad team names, Concourse can match
 `my-group` without additional claim transformation.
+
+## Grafana Generic OAuth
+
+`lp-api-proxy` works with Grafana's
+[Generic OAuth](https://grafana.com/docs/grafana/latest/setup-grafana/configure-access/configure-authentication/generic-oauth/)
+provider using the following settings:
+
+```ini
+[auth.generic_oauth]
+enabled = true
+name = Launchpad
+client_id = <client-id>
+client_secret = <client-secret>
+scopes = openid profile email
+
+auth_url = https://<proxy-base-url>/oauth2/login
+token_url = https://<proxy-base-url>/oauth2/token
+api_url = https://<proxy-base-url>/oauth2/userinfo
+
+use_pkce = true
+use_refresh_token = true
+validate_id_token = true
+jwk_set_url = https://<proxy-base-url>/oauth2/jwks
+
+groups_attribute_path = groups
+allowed_groups = my-team-a,my-team-b
+role_attribute_path = contains(groups[*], 'my-admin-team') && 'Admin' || 'Viewer'
+```
+
+Notes:
+- Keep `scopes = openid profile email`; `groups` is always included in tokens and `/oauth2/userinfo` without requesting a `groups` scope.
+- `groups` contains bare Launchpad team names (without any `grp:` prefix).
+- Refresh tokens are issued automatically for confidential clients (authenticated with `client_secret`) and re-fetch Launchpad profile/groups on refresh.
+- Grafana requires an `email` claim for login/sign-up; users who hide their email in Launchpad will not have `email` populated (the proxy logs a warning).
+- When `allow-permission` is `READ_PUBLIC`, Launchpad returns `401` (`launchpad.LimitedView`) for users in private teams, so the proxy falls back to public direct team memberships only.

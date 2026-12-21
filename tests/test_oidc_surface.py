@@ -23,6 +23,13 @@ class OidcSurfaceTest(unittest.TestCase):
         self.assertIn("/oauth2/userinfo", paths)
         self.assertIn("/oauth2/jwks", paths)
 
+    def test_discovery_advertises_supported_grant_types(self):
+        discovery = main.oidc_provider_discovery()
+        self.assertEqual(
+            discovery["grant_types_supported"],
+            ["authorization_code", "refresh_token"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
