@@ -450,6 +450,7 @@ PROXY_JWT_ENCRYPTION_KEY = os.environ.get("PROXY_JWT_ENCRYPTION_KEY")
 PROXY_JWT_ISSUER = os.environ.get("PROXY_JWT_ISSUER") or PROXY_BASE_URL
 PROXY_JWT_AUDIENCE = os.environ.get("PROXY_JWT_AUDIENCE", "lp-api-proxy")
 PROXY_JWT_TTL_SECONDS = int(os.environ.get("PROXY_JWT_TTL_SECONDS", "2592000"))
+PROXY_REFRESH_TTL_SECONDS = int(os.environ.get("PROXY_REFRESH_TTL_SECONDS", "2592000"))
 PROXY_CODE_TTL_SECONDS = int(os.environ.get("PROXY_CODE_TTL_SECONDS", "120"))
 LOGIN_SESSION_TTL_SECONDS = int(os.environ.get("LOGIN_SESSION_TTL_SECONDS", "600"))
 
@@ -680,6 +681,10 @@ def _lp_fetch_groups(oauth_authorization_header, me_data):
     return sorted(group_names)
 
 
+class LaunchpadAuthError(HTTPException):
+    """Raised when Launchpad rejects the stored OAuth 1.0a credential (401/403)."""
+
+
 def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
     auth = _oauth1_authorization_header(
         oauth_consumer_key,
@@ -707,6 +712,11 @@ def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
             me_url,
             resp.status_code,
         )
+        if resp.status_code in (401, 403):
+            raise LaunchpadAuthError(
+                status_code=502,
+                detail=f"Failed to fetch Launchpad user info: {resp.text}",
+            )
         raise HTTPException(
             status_code=502,
             detail=f"Failed to fetch Launchpad user info: {resp.text}",
@@ -1172,28 +1182,11 @@ def _parse_basic_client_credentials(
     return urllib.parse.unquote(raw_id), urllib.parse.unquote(raw_secret)
 
 
-@app.post("/oauth2/token", response_class=JSONResponse)
-def oauth2_launchpad_token(
-    grant_type: Annotated[str, Form()],
-    code: Annotated[Optional[str], Form()] = None,
-    redirect_uri: Annotated[Optional[str], Form()] = None,
-    client_id: Annotated[Optional[str], Form()] = None,
-    client_secret: Annotated[Optional[str], Form()] = None,
-    code_verifier: Annotated[Optional[str], Form()] = None,
-    authorization: Annotated[Optional[str], Header()] = None,
-    response: Response = None,
-):
-    """OIDC token endpoint. Exchanges an authorization code for id_token +
-    access_token (with RFC 6749 JSON error responses and no-store headers)."""
-    if grant_type != "authorization_code":
-        raise OAuthTokenError(
-            "unsupported_grant_type",
-            f"Unsupported grant_type: {grant_type}",
-            status_code=400,
-        )
-    if not code:
-        raise OAuthTokenError("invalid_request", "code is required", status_code=400)
-
+def _resolve_token_client(
+    client_id: Optional[str],
+    client_secret: Optional[str],
+    authorization: Optional[str],
+) -> tuple[str, OidcClientConfig, Optional[str]]:
     if not isinstance(authorization, str):
         authorization = None
 
@@ -1247,6 +1240,173 @@ def oauth2_launchpad_token(
     provided_secret = (
         basic_client_secret if basic_client_secret is not None else client_secret
     )
+    return effective_client_id, client_cfg, provided_secret
+
+
+def _issue_token_response(
+    effective_client_id: str,
+    user: dict,
+    lp_cred: str,
+    oauth_consumer_key: str,
+    scope: str,
+    nonce: Optional[str] = None,
+    include_refresh_token: bool = False,
+) -> dict:
+    groups = user.get("groups", [])
+    now = int(time.time())
+
+    id_token = _sign_id_token(
+        {
+            "iss": PROXY_JWT_ISSUER,
+            "aud": effective_client_id,
+            "sub": user["sub"],
+            "username": user.get("username", user["sub"]),
+            "user_id": user.get("user_id", user["sub"]),
+            "name": user["name"],
+            "groups": groups,
+            "iat": now,
+            "exp": now + PROXY_JWT_TTL_SECONDS,
+            **({"email": user["email"]} if user.get("email") else {}),
+            **({"email_verified": user["email_verified"]} if user.get("email") else {}),
+            **({"nonce": nonce} if nonce else {}),
+        }
+    )
+
+    access_token = _sign_jwt(
+        {
+            "typ": "lp-access",
+            "aud": PROXY_JWT_AUDIENCE,
+            "sub": user["sub"],
+            "username": user.get("username", user["sub"]),
+            "user_id": user.get("user_id", user["sub"]),
+            "lp_oauth_consumer_key": oauth_consumer_key,
+            "name": user["name"],
+            "groups": groups,
+            "lp_cred": lp_cred,
+            **({"email": user["email"]} if user.get("email") else {}),
+            **({"email_verified": user["email_verified"]} if user.get("email") else {}),
+        },
+        PROXY_JWT_TTL_SECONDS,
+    )
+
+    payload = {
+        "access_token": access_token,
+        "id_token": id_token,
+        "token_type": "bearer",
+        "expires_in": PROXY_JWT_TTL_SECONDS,
+    }
+    if include_refresh_token:
+        payload["refresh_token"] = _sign_jwt(
+            {
+                "typ": "lp-refresh",
+                "aud": PROXY_JWT_AUDIENCE,
+                "client_id": effective_client_id,
+                "sub": user["sub"],
+                "scope": scope,
+                "lp_cred": lp_cred,
+            },
+            PROXY_REFRESH_TTL_SECONDS,
+        )
+    return payload
+
+
+def _set_no_store_headers(response: Optional[Response]) -> None:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+
+@app.post("/oauth2/token", response_class=JSONResponse)
+def oauth2_launchpad_token(
+    grant_type: Annotated[str, Form()],
+    code: Annotated[Optional[str], Form()] = None,
+    redirect_uri: Annotated[Optional[str], Form()] = None,
+    client_id: Annotated[Optional[str], Form()] = None,
+    client_secret: Annotated[Optional[str], Form()] = None,
+    code_verifier: Annotated[Optional[str], Form()] = None,
+    refresh_token: Annotated[Optional[str], Form()] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
+    response: Response = None,
+):
+    """OIDC token endpoint. Exchanges an authorization code or refresh token
+    for id_token + access_token (with RFC 6749 JSON errors and no-store)."""
+    if grant_type not in ("authorization_code", "refresh_token"):
+        raise OAuthTokenError(
+            "unsupported_grant_type",
+            f"Unsupported grant_type: {grant_type}",
+            status_code=400,
+        )
+
+    if grant_type == "refresh_token":
+        if not refresh_token:
+            raise OAuthTokenError(
+                "invalid_request", "refresh_token is required", status_code=400
+            )
+        effective_client_id, client_cfg, provided_secret = _resolve_token_client(
+            client_id, client_secret, authorization
+        )
+        if not provided_secret or not client_cfg.client_secret or not secrets.compare_digest(
+            provided_secret, client_cfg.client_secret
+        ):
+            raise OAuthTokenError(
+                "invalid_client",
+                "Valid client_secret is required",
+                status_code=401,
+            )
+        try:
+            refresh_claims = _verify_jwt(refresh_token, audience=PROXY_JWT_AUDIENCE)
+        except HTTPException as exc:
+            raise OAuthTokenError(
+                "invalid_grant", str(exc.detail), status_code=400
+            ) from exc
+        if (
+            refresh_claims.get("typ") != "lp-refresh"
+            or "lp_cred" not in refresh_claims
+            or refresh_claims.get("client_id") != effective_client_id
+        ):
+            raise OAuthTokenError(
+                "invalid_grant", "Invalid refresh_token", status_code=400
+            )
+        try:
+            cred = json.loads(
+                _fernet().decrypt(refresh_claims["lp_cred"].encode()).decode()
+            )
+            oauth_consumer_key = cred.get("oauth_consumer_key", effective_client_id)
+            oauth_token = cred["oauth_token"]
+            oauth_token_secret = cred["oauth_token_secret"]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise OAuthTokenError(
+                "invalid_grant", "Invalid encrypted credential", status_code=400
+            ) from exc
+        try:
+            user = _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key)
+        except LaunchpadAuthError as exc:
+            raise OAuthTokenError(
+                "invalid_grant", str(exc.detail), status_code=400
+            ) from exc
+        except HTTPException as exc:
+            raise OAuthTokenError(
+                "temporarily_unavailable", str(exc.detail), status_code=502
+            ) from exc
+
+        _set_no_store_headers(response)
+        return _issue_token_response(
+            effective_client_id=effective_client_id,
+            user=user,
+            lp_cred=refresh_claims["lp_cred"],
+            oauth_consumer_key=oauth_consumer_key,
+            scope=refresh_claims.get("scope", "openid profile email"),
+            include_refresh_token=True,
+        )
+
+    if not code:
+        raise OAuthTokenError("invalid_request", "code is required", status_code=400)
+
+    effective_client_id, client_cfg, provided_secret = _resolve_token_client(
+        client_id, client_secret, authorization
+    )
 
     try:
         code_claims = _verify_jwt(code)
@@ -1266,7 +1426,8 @@ def oauth2_launchpad_token(
         raise OAuthTokenError("invalid_grant", "redirect_uri mismatch", status_code=400)
 
     # Authenticate the client
-    if provided_secret is not None:
+    is_confidential = provided_secret is not None
+    if is_confidential:
         if not client_cfg.client_secret or not secrets.compare_digest(
             provided_secret, client_cfg.client_secret
         ):
@@ -1302,55 +1463,16 @@ def oauth2_launchpad_token(
                 "invalid_grant", "code_verifier mismatch", status_code=400
             )
 
-    user = code_claims["user"]
-    groups = user.get("groups", [])
-    now = int(time.time())
-    oauth_consumer_key = code_claims.get("oauth_consumer_key") or effective_client_id
-
-    id_token = _sign_id_token(
-        {
-            "iss": PROXY_JWT_ISSUER,
-            "aud": effective_client_id,
-            "sub": user["sub"],
-            "username": user.get("username", user["sub"]),
-            "user_id": user.get("user_id", user["sub"]),
-            "name": user["name"],
-            "groups": groups,
-            "iat": now,
-            "exp": now + PROXY_JWT_TTL_SECONDS,
-            **({"email": user["email"]} if user.get("email") else {}),
-            **({"email_verified": user["email_verified"]} if user.get("email") else {}),
-            **({"nonce": code_claims["nonce"]} if code_claims.get("nonce") else {}),
-        }
+    _set_no_store_headers(response)
+    return _issue_token_response(
+        effective_client_id=effective_client_id,
+        user=code_claims["user"],
+        lp_cred=code_claims["lp_cred"],
+        oauth_consumer_key=code_claims.get("oauth_consumer_key") or effective_client_id,
+        scope=code_claims.get("scope", "openid profile email"),
+        nonce=code_claims.get("nonce"),
+        include_refresh_token=is_confidential,
     )
-
-    access_token = _sign_jwt(
-        {
-            "typ": "lp-access",
-            "aud": PROXY_JWT_AUDIENCE,
-            "sub": user["sub"],
-            "username": user.get("username", user["sub"]),
-            "user_id": user.get("user_id", user["sub"]),
-            "lp_oauth_consumer_key": oauth_consumer_key,
-            "name": user["name"],
-            "groups": groups,
-            "lp_cred": code_claims["lp_cred"],
-            **({"email": user["email"]} if user.get("email") else {}),
-            **({"email_verified": user["email_verified"]} if user.get("email") else {}),
-        },
-        PROXY_JWT_TTL_SECONDS,
-    )
-
-    if response is not None:
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Pragma"] = "no-cache"
-
-    return {
-        "access_token": access_token,
-        "id_token": id_token,
-        "token_type": "bearer",
-        "expires_in": PROXY_JWT_TTL_SECONDS,
-    }
 
 
 @app.get("/oauth2/userinfo", response_class=JSONResponse)

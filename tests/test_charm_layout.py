@@ -50,6 +50,7 @@ class CharmLayoutTest(unittest.TestCase):
         self.assertNotIn("default", options["proxy-oidc-clients"])
         self.assertEqual(options["proxy-oidc-client-id"]["default"], "")
         self.assertEqual(options["proxy-jwt-audience"]["default"], "lp-api-proxy")
+        self.assertEqual(options["proxy-refresh-ttl-seconds"]["default"], 2592000)
 
     def test_proxy_options_retired_from_config_yaml(self):
         cfg = yaml.safe_load((REPO_ROOT / "config.yaml").read_text())
@@ -180,6 +181,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-refresh-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
                 allowed-origins) echo "" ;;
@@ -261,6 +263,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-refresh-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
                 allowed-origins) echo "https://prod.example.com,https://stag.example.com" ;;
@@ -304,6 +307,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-refresh-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
                 allowed-origins) echo "https://prod.example.com" ;;
@@ -341,6 +345,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
+                proxy-refresh-ttl-seconds) echo "2592000" ;;
                 proxy-code-ttl-seconds) echo "120" ;;
                 login-session-ttl-seconds) echo "600" ;;
                 allowed-origins) echo "https://prod.example.com" ;;
@@ -404,6 +409,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                     proxy-jwt-issuer) echo "" ;;
                     proxy-jwt-audience) echo "lp-api-proxy" ;;
                     proxy-jwt-ttl-seconds) echo "2592000" ;;
+                    proxy-refresh-ttl-seconds) echo "2592000" ;;
                     proxy-code-ttl-seconds) echo "120" ;;
                     login-session-ttl-seconds) echo "600" ;;
                     allowed-origins) echo "{bad_origins}" ;;
@@ -453,6 +459,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                     proxy-jwt-issuer) echo "" ;;
                     proxy-jwt-audience) echo "lp-api-proxy" ;;
                     proxy-jwt-ttl-seconds) echo "2592000" ;;
+                    proxy-refresh-ttl-seconds) echo "2592000" ;;
                     proxy-code-ttl-seconds) echo "120" ;;
                     login-session-ttl-seconds) echo "600" ;;
                     allowed-origins) echo "https://grafana.example.com" ;;

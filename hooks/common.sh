@@ -136,7 +136,7 @@ write_env_file() {
   base_url="$(effective_base_url)"
 
   local client_id client_secret oidc_clients_secret oidc_clients_b64
-  local jwt_secret jwt_key rsa_private_key rsa_private_key_b64 jwt_issuer jwt_aud jwt_ttl code_ttl session_ttl allowed_origins allow_permission
+  local jwt_secret jwt_key rsa_private_key rsa_private_key_b64 jwt_issuer jwt_aud jwt_ttl refresh_ttl code_ttl session_ttl allowed_origins allow_permission
   local http_proxy https_proxy no_proxy
   client_id="$(config proxy-oidc-client-id)"
   client_secret="$(config proxy-oidc-client-secret)"
@@ -159,6 +159,7 @@ write_env_file() {
   jwt_issuer="$(config proxy-jwt-issuer)"
   jwt_aud="$(config proxy-jwt-audience)"
   jwt_ttl="$(to_int_string "$(config proxy-jwt-ttl-seconds)")"
+  refresh_ttl="$(to_int_string "$(config proxy-refresh-ttl-seconds)")"
   code_ttl="$(to_int_string "$(config proxy-code-ttl-seconds)")"
   session_ttl="$(to_int_string "$(config login-session-ttl-seconds)")"
   allowed_origins="$(config allowed-origins)"
@@ -189,6 +190,7 @@ PROXY_RSA_PRIVATE_KEY_B64=${rsa_private_key_b64}
 PROXY_JWT_ISSUER=${jwt_issuer}
 PROXY_JWT_AUDIENCE=${jwt_aud}
 PROXY_JWT_TTL_SECONDS=${jwt_ttl}
+PROXY_REFRESH_TTL_SECONDS=${refresh_ttl}
 PROXY_CODE_TTL_SECONDS=${code_ttl}
 LOGIN_SESSION_TTL_SECONDS=${session_ttl}
 PROXY_ALLOWED_ORIGINS=${allowed_origins}

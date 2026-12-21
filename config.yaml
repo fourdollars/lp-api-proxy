@@ -59,6 +59,10 @@ options:
     type: int
     default: 2592000
     description: Access-token lifetime in seconds.
+  proxy-refresh-ttl-seconds:
+    type: int
+    default: 2592000
+    description: Refresh-token lifetime in seconds.
   proxy-code-ttl-seconds:
     type: int
     default: 120
