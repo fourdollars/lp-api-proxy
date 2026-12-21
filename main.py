@@ -725,6 +725,12 @@ def _lp_fetch_me(oauth_token, oauth_token_secret, oauth_consumer_key):
     if email:
         user["email"] = email
         user["email_verified"] = True
+    else:
+        logger.warning(
+            "Launchpad user %s has no exposed preferred email; "
+            "OIDC clients requiring email (e.g. Grafana) may reject login",
+            username,
+        )
     return user
 
 

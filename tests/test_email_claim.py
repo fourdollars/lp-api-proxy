@@ -1,6 +1,7 @@
 import importlib
 import os
 import unittest
+from unittest.mock import MagicMock, patch
 
 
 class EmailClaimTest(unittest.TestCase):
@@ -93,6 +94,37 @@ class EmailClaimTest(unittest.TestCase):
         self.assertIn("email", discovery["claims_supported"])
         self.assertIn("email_verified", discovery["claims_supported"])
         self.assertIn("email", discovery["scopes_supported"])
+
+    def test_lp_fetch_me_warns_when_preferred_email_missing(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "name": "noemail",
+            "display_name": "No Email User",
+            "memberships_details_collection_link": None,
+        }
+        with patch.object(self.main.requests, "get", return_value=mock_resp), \
+             self.assertLogs(self.main.logger, level="WARNING") as cm:
+            user = self.main._lp_fetch_me("tok", "sec", "ck")
+        self.assertNotIn("email", user)
+        self.assertTrue(any("noemail" in msg and "email" in msg for msg in cm.output))
+
+    def test_lp_fetch_me_does_not_warn_when_preferred_email_present(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "name": "alice",
+            "display_name": "Alice",
+            "preferred_email_address_link": (
+                "https://api.launchpad.net/devel/~alice/+email/alice%40example.com"
+            ),
+            "memberships_details_collection_link": None,
+        }
+        with patch.object(self.main.requests, "get", return_value=mock_resp), \
+             patch.object(self.main.logger, "warning") as mock_warn:
+            user = self.main._lp_fetch_me("tok", "sec", "ck")
+        self.assertEqual(user["email"], "alice@example.com")
+        mock_warn.assert_not_called()
 
 
 if __name__ == "__main__":
