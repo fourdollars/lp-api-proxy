@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Form, Header, Request, Query
+from fastapi import FastAPI, HTTPException, Form, Header, Request, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
@@ -813,6 +813,24 @@ app.add_middleware(
 # app.add_middleware(PathCorrectionMiddleware)
 
 
+class OAuthTokenError(HTTPException):
+    """RFC 6749 §5.2 error for /oauth2/token responses."""
+
+    def __init__(self, error: str, error_description: str, status_code: int = 400):
+        self.error = error
+        self.error_description = error_description
+        super().__init__(status_code=status_code, detail=error_description)
+
+
+@app.exception_handler(OAuthTokenError)
+def oauth_token_exception_handler(request, exc):
+    return JSONResponse(
+        {"error": exc.error, "error_description": exc.error_description},
+        status_code=exc.status_code,
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
 @app.exception_handler(StarletteHTTPException)
 def http_exception_handler(request, exc):
     return PlainTextResponse(str(exc.detail), status_code=exc.status_code)
@@ -1163,35 +1181,51 @@ def oauth2_launchpad_token(
     client_secret: Annotated[Optional[str], Form()] = None,
     code_verifier: Annotated[Optional[str], Form()] = None,
     authorization: Annotated[Optional[str], Header()] = None,
+    response: Response = None,
 ):
-    """OIDC token endpoint. Concourse calls this (server-to-server) to
-    exchange the authorization code for id_token + access_token."""
+    """OIDC token endpoint. Exchanges an authorization code for id_token +
+    access_token (with RFC 6749 JSON error responses and no-store headers)."""
     if grant_type != "authorization_code":
-        raise HTTPException(
-            status_code=400, detail=f"Unsupported grant_type: {grant_type}"
+        raise OAuthTokenError(
+            "unsupported_grant_type",
+            f"Unsupported grant_type: {grant_type}",
+            status_code=400,
         )
     if not code:
-        raise HTTPException(status_code=400, detail="code is required")
+        raise OAuthTokenError("invalid_request", "code is required", status_code=400)
 
     if not isinstance(authorization, str):
         authorization = None
 
-    basic_client_id, basic_client_secret = _parse_basic_client_credentials(
-        authorization
-    )
+    try:
+        basic_client_id, basic_client_secret = _parse_basic_client_credentials(
+            authorization
+        )
+    except HTTPException as exc:
+        raise OAuthTokenError(
+            "invalid_client", str(exc.detail), status_code=exc.status_code
+        ) from exc
     if basic_client_secret is not None and client_secret is not None:
-        raise HTTPException(
+        raise OAuthTokenError(
+            "invalid_request",
+            "Multiple client authentication methods are not supported",
             status_code=400,
-            detail="Multiple client authentication methods are not supported",
         )
     if (
         basic_client_id is not None
         and client_id is not None
         and basic_client_id != client_id
     ):
-        raise HTTPException(status_code=400, detail="Conflicting client_id values")
+        raise OAuthTokenError(
+            "invalid_request", "Conflicting client_id values", status_code=400
+        )
 
-    clients = _require_oidc_clients()
+    try:
+        clients = _require_oidc_clients()
+    except HTTPException as exc:
+        raise OAuthTokenError(
+            "server_error", str(exc.detail), status_code=exc.status_code
+        ) from exc
     resolved_client_id = (
         basic_client_id if basic_client_id is not None else client_id
     )
@@ -1202,32 +1236,43 @@ def oauth2_launchpad_token(
     elif len(clients) == 1:
         effective_client_id = next(iter(clients))
     else:
-        raise HTTPException(status_code=400, detail="client_id is required")
+        raise OAuthTokenError(
+            "invalid_request", "client_id is required", status_code=400
+        )
 
     client_cfg = clients.get(effective_client_id)
     if client_cfg is None:
-        raise HTTPException(status_code=401, detail="Invalid client_id")
+        raise OAuthTokenError("invalid_client", "Invalid client_id", status_code=401)
 
     provided_secret = (
         basic_client_secret if basic_client_secret is not None else client_secret
     )
 
-    code_claims = _verify_jwt(code)
+    try:
+        code_claims = _verify_jwt(code)
+    except HTTPException as exc:
+        raise OAuthTokenError(
+            "invalid_grant", str(exc.detail), status_code=400
+        ) from exc
     if code_claims.get("typ") != "lp-code":
-        raise HTTPException(status_code=400, detail="Invalid authorization code")
+        raise OAuthTokenError(
+            "invalid_grant", "Invalid authorization code", status_code=400
+        )
 
     # Validate client binding
     if code_claims.get("client_id") != effective_client_id:
-        raise HTTPException(status_code=400, detail="client_id mismatch")
+        raise OAuthTokenError("invalid_grant", "client_id mismatch", status_code=400)
     if code_claims.get("redirect_uri") and code_claims["redirect_uri"] != redirect_uri:
-        raise HTTPException(status_code=400, detail="redirect_uri mismatch")
+        raise OAuthTokenError("invalid_grant", "redirect_uri mismatch", status_code=400)
 
     # Authenticate the client
     if provided_secret is not None:
         if not client_cfg.client_secret or not secrets.compare_digest(
             provided_secret, client_cfg.client_secret
         ):
-            raise HTTPException(status_code=401, detail="Invalid client_secret")
+            raise OAuthTokenError(
+                "invalid_client", "Invalid client_secret", status_code=401
+            )
     else:
         # PKCE without client_secret is permitted only for the default legacy
         # client serving the same-origin <PROXY_BASE_URL>/example.html test page.
@@ -1239,22 +1284,23 @@ def oauth2_launchpad_token(
             and bool(code_claims.get("code_challenge"))
         )
         if not is_same_origin_example or not code_verifier:
-            raise HTTPException(
-                status_code=401,
-                detail="client_secret is required",
+            raise OAuthTokenError(
+                "invalid_client", "client_secret is required", status_code=401
             )
 
     # Verify PKCE if code_challenge was stored
     if code_claims.get("code_challenge"):
         if not code_verifier:
-            raise HTTPException(
-                status_code=400, detail="code_verifier required (PKCE)"
+            raise OAuthTokenError(
+                "invalid_grant", "code_verifier required (PKCE)", status_code=400
             )
         digest = base64.urlsafe_b64encode(
             hashlib.sha256(code_verifier.encode()).digest()
         ).rstrip(b"=").decode()
         if digest != code_claims["code_challenge"]:
-            raise HTTPException(status_code=400, detail="code_verifier mismatch")
+            raise OAuthTokenError(
+                "invalid_grant", "code_verifier mismatch", status_code=400
+            )
 
     user = code_claims["user"]
     groups = user.get("groups", [])
@@ -1294,6 +1340,10 @@ def oauth2_launchpad_token(
         },
         PROXY_JWT_TTL_SECONDS,
     )
+
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
 
     return {
         "access_token": access_token,
