@@ -429,7 +429,19 @@ def _compute_cors_origins() -> list[str]:
     return ["*"]
 
 
-PROXY_RSA_PRIVATE_KEY_PEM = os.environ.get("PROXY_RSA_PRIVATE_KEY")
+def _load_rsa_private_key_pem() -> Optional[str]:
+    raw_b64 = (os.environ.get("PROXY_RSA_PRIVATE_KEY_B64", "") or "").strip()
+    if raw_b64:
+        try:
+            return base64.b64decode(raw_b64.encode("ascii"), validate=True).decode(
+                "utf-8"
+            )
+        except Exception as exc:
+            raise ValueError(f"Invalid PROXY_RSA_PRIVATE_KEY_B64: {exc}") from exc
+    return os.environ.get("PROXY_RSA_PRIVATE_KEY")
+
+
+PROXY_RSA_PRIVATE_KEY_PEM = _load_rsa_private_key_pem()
 PROXY_OIDC_CLIENT_ID = (os.environ.get("PROXY_OIDC_CLIENT_ID", "") or "").strip()
 PROXY_OIDC_CLIENT_SECRET = os.environ.get("PROXY_OIDC_CLIENT_SECRET") or None
 OIDC_CLIENTS = _load_oidc_clients()
@@ -445,6 +457,23 @@ LOGIN_SESSION_TTL_SECONDS = int(os.environ.get("LOGIN_SESSION_TTL_SECONDS", "600
 
 _rsa_private_key = None
 _rsa_key_id = None
+
+
+def _jwk_thumbprint(pub_numbers) -> str:
+    canonical = json.dumps(
+        {
+            "e": _int_to_base64url(pub_numbers.e),
+            "kty": "RSA",
+            "n": _int_to_base64url(pub_numbers.n),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(canonical).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
 
 
 def _get_rsa_private_key():
@@ -463,7 +492,7 @@ def _get_rsa_private_key():
             _rsa_private_key = _rsa_gen.generate_private_key(
                 public_exponent=65537, key_size=2048
             )
-        _rsa_key_id = secrets.token_hex(8)
+        _rsa_key_id = _jwk_thumbprint(_rsa_private_key.public_key().public_numbers())
     return _rsa_private_key, _rsa_key_id
 
 
@@ -899,8 +928,11 @@ def oidc_provider_discovery(request: Request = None):
 
 @app.get("/oauth2/jwks", response_class=JSONResponse)
 def launchpad_jwks():
-    """JWKS endpoint — Concourse fetches this to verify id_token RS256 signatures."""
-    return _jwks_document()
+    """JWKS endpoint — clients fetch this to verify id_token RS256 signatures."""
+    return JSONResponse(
+        _jwks_document(),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 def _require_oidc_clients() -> dict[str, OidcClientConfig]:

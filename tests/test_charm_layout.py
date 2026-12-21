@@ -176,6 +176,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-oidc-clients) echo "" ;;
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
+                proxy-rsa-private-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
@@ -256,6 +257,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-oidc-clients) echo "secret:abc123" ;;
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
+                proxy-rsa-private-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
@@ -298,6 +300,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-oidc-clients) echo "" ;;
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
+                proxy-rsa-private-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
@@ -334,6 +337,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proxy-oidc-clients) echo "secret:abc123" ;;
                 proxy-jwt-secret) echo "" ;;
                 proxy-jwt-encryption-key) echo "" ;;
+                proxy-rsa-private-key) echo "" ;;
                 proxy-jwt-issuer) echo "" ;;
                 proxy-jwt-audience) echo "lp-api-proxy" ;;
                 proxy-jwt-ttl-seconds) echo "2592000" ;;
@@ -396,6 +400,7 @@ class CharmProxyEnvTest(unittest.TestCase):
                     proxy-oidc-clients) echo "" ;;
                     proxy-jwt-secret) echo "" ;;
                     proxy-jwt-encryption-key) echo "" ;;
+                    proxy-rsa-private-key) echo "" ;;
                     proxy-jwt-issuer) echo "" ;;
                     proxy-jwt-audience) echo "lp-api-proxy" ;;
                     proxy-jwt-ttl-seconds) echo "2592000" ;;
@@ -411,6 +416,108 @@ class CharmProxyEnvTest(unittest.TestCase):
                 proc = self._run_common(script)
                 self.assertIn("STATUS:blocked:", proc.stdout)
                 self.assertFalse((tmp_path / "lp-api-proxy.service").exists())
+
+    def test_write_env_file_persists_and_overrides_rsa_private_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            state_file = state_dir / "generated-secrets.env"
+            env_file = tmp_path / "lp-api-proxy.env"
+            custom_pem = (
+                "-----BEGIN PRIVATE KEY-----\n"
+                "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n"
+                "-----END PRIVATE KEY-----\n"
+            )
+            custom_pem_path = tmp_path / "custom.pem"
+            custom_pem_path.write_text(custom_pem)
+
+            def run_write(rsa_config_expr: str) -> dict[str, str]:
+                script = f"""
+                source "{REPO_ROOT}/hooks/common.sh"
+                STATE_DIR="{state_dir}"
+                STATE_FILE="{state_file}"
+                ENV_FILE="{env_file}"
+                unit-get() {{ echo "127.0.0.1"; }}
+                status-set() {{ :; }}
+                config() {{
+                  case "$1" in
+                    listen-host) echo "0.0.0.0" ;;
+                    listen-port) echo "3456" ;;
+                    proxy-base-url) echo "https://proxy.example.com" ;;
+                    proxy-oidc-client-id) echo "grafana" ;;
+                    proxy-oidc-client-secret) echo "sec" ;;
+                    proxy-oidc-clients) echo "" ;;
+                    proxy-jwt-secret) echo "" ;;
+                    proxy-jwt-encryption-key) echo "" ;;
+                    proxy-rsa-private-key) {rsa_config_expr} ;;
+                    proxy-jwt-issuer) echo "" ;;
+                    proxy-jwt-audience) echo "lp-api-proxy" ;;
+                    proxy-jwt-ttl-seconds) echo "2592000" ;;
+                    proxy-code-ttl-seconds) echo "120" ;;
+                    login-session-ttl-seconds) echo "600" ;;
+                    allowed-origins) echo "https://grafana.example.com" ;;
+                    allow-permission) echo "" ;;
+                    *) return 1 ;;
+                  esac
+                }}
+                write_env_file
+                """
+                self._run_common(script)
+                return self._parse_env_file(env_file)
+
+            # 1. Auto-generates a valid PEM and persists it across re-runs.
+            first = run_write('echo ""')
+            second = run_write('echo ""')
+            self.assertIn("PROXY_RSA_PRIVATE_KEY_B64", first)
+            self.assertTrue(first["PROXY_RSA_PRIVATE_KEY_B64"])
+            self.assertEqual(
+                first["PROXY_RSA_PRIVATE_KEY_B64"],
+                second["PROXY_RSA_PRIVATE_KEY_B64"],
+            )
+            decoded_auto = base64.b64decode(
+                first["PROXY_RSA_PRIVATE_KEY_B64"], validate=True
+            ).decode("utf-8")
+            self.assertIn("PRIVATE KEY", decoded_auto)
+
+            # 2. Explicit proxy-rsa-private-key overrides the generated key.
+            overridden = run_write(f'cat "{custom_pem_path}"')
+            decoded_override = base64.b64decode(
+                overridden["PROXY_RSA_PRIVATE_KEY_B64"], validate=True
+            ).decode("utf-8")
+            self.assertEqual(decoded_override.strip(), custom_pem.strip())
+
+            # 3. Clearing proxy-rsa-private-key falls back to the persisted key.
+            fallback = run_write('echo ""')
+            self.assertEqual(
+                fallback["PROXY_RSA_PRIVATE_KEY_B64"],
+                first["PROXY_RSA_PRIVATE_KEY_B64"],
+            )
+
+    def test_generate_defaults_upgrades_legacy_state_file_without_rsa_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            state_dir.mkdir(mode=0o700)
+            state_file = state_dir / "generated-secrets.env"
+            state_file.write_text(
+                "PROXY_JWT_SECRET=existing-jwt-secret\n"
+                "PROXY_JWT_ENCRYPTION_KEY=existing-fernet-key\n"
+            )
+            script = f"""
+            source "{REPO_ROOT}/hooks/common.sh"
+            STATE_DIR="{state_dir}"
+            STATE_FILE="{state_file}"
+            generate_defaults_if_missing
+            """
+            self._run_common(script)
+            parsed = self._parse_env_file(state_file)
+            self.assertEqual(parsed["PROXY_JWT_SECRET"], "existing-jwt-secret")
+            self.assertEqual(parsed["PROXY_JWT_ENCRYPTION_KEY"], "existing-fernet-key")
+            self.assertTrue(parsed.get("PROXY_RSA_PRIVATE_KEY_B64"))
+            decoded = base64.b64decode(
+                parsed["PROXY_RSA_PRIVATE_KEY_B64"], validate=True
+            ).decode("utf-8")
+            self.assertIn("PRIVATE KEY", decoded)
 
 
 if __name__ == "__main__":

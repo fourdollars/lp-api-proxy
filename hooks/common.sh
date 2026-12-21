@@ -70,6 +70,7 @@ generate_defaults_if_missing() {
     cat >"${STATE_FILE}" <<'EOF'
 PROXY_JWT_SECRET=
 PROXY_JWT_ENCRYPTION_KEY=
+PROXY_RSA_PRIVATE_KEY_B64=
 EOF
     chmod 600 "${STATE_FILE}"
   fi
@@ -77,7 +78,7 @@ EOF
   # shellcheck disable=SC1090
   source "${STATE_FILE}"
 
-  if [[ -z "${PROXY_JWT_SECRET}" ]]; then
+  if [[ -z "${PROXY_JWT_SECRET:-}" ]]; then
     PROXY_JWT_SECRET="$(python3 - <<'PY'
 import secrets
 print(secrets.token_urlsafe(48))
@@ -85,7 +86,7 @@ PY
 )"
   fi
 
-  if [[ -z "${PROXY_JWT_ENCRYPTION_KEY}" ]]; then
+  if [[ -z "${PROXY_JWT_ENCRYPTION_KEY:-}" ]]; then
     PROXY_JWT_ENCRYPTION_KEY="$(python3 - <<'PY'
 import base64, os
 print(base64.urlsafe_b64encode(os.urandom(32)).decode())
@@ -93,9 +94,14 @@ PY
 )"
   fi
 
+  if [[ -z "${PROXY_RSA_PRIVATE_KEY_B64:-}" ]]; then
+    PROXY_RSA_PRIVATE_KEY_B64="$(openssl genrsa 2048 2>/dev/null | base64 | tr -d '\n')"
+  fi
+
   cat >"${STATE_FILE}" <<EOF
 PROXY_JWT_SECRET=${PROXY_JWT_SECRET}
 PROXY_JWT_ENCRYPTION_KEY=${PROXY_JWT_ENCRYPTION_KEY}
+PROXY_RSA_PRIVATE_KEY_B64=${PROXY_RSA_PRIVATE_KEY_B64}
 EOF
   chmod 600 "${STATE_FILE}"
 }
@@ -130,7 +136,7 @@ write_env_file() {
   base_url="$(effective_base_url)"
 
   local client_id client_secret oidc_clients_secret oidc_clients_b64
-  local jwt_secret jwt_key jwt_issuer jwt_aud jwt_ttl code_ttl session_ttl allowed_origins allow_permission
+  local jwt_secret jwt_key rsa_private_key rsa_private_key_b64 jwt_issuer jwt_aud jwt_ttl code_ttl session_ttl allowed_origins allow_permission
   local http_proxy https_proxy no_proxy
   client_id="$(config proxy-oidc-client-id)"
   client_secret="$(config proxy-oidc-client-secret)"
@@ -149,6 +155,7 @@ write_env_file() {
   fi
   jwt_secret="$(config proxy-jwt-secret)"
   jwt_key="$(config proxy-jwt-encryption-key)"
+  rsa_private_key="$(config proxy-rsa-private-key)"
   jwt_issuer="$(config proxy-jwt-issuer)"
   jwt_aud="$(config proxy-jwt-audience)"
   jwt_ttl="$(to_int_string "$(config proxy-jwt-ttl-seconds)")"
@@ -166,6 +173,11 @@ write_env_file() {
   if [[ -z "${jwt_key}" ]]; then
     jwt_key="${PROXY_JWT_ENCRYPTION_KEY}"
   fi
+  if [[ -n "$(trim_whitespace "${rsa_private_key}")" ]]; then
+    rsa_private_key_b64="$(printf '%s' "${rsa_private_key}" | base64 | tr -d '\n')"
+  else
+    rsa_private_key_b64="${PROXY_RSA_PRIVATE_KEY_B64}"
+  fi
 
   cat >"${ENV_FILE}" <<EOF
 PROXY_BASE_URL=${base_url}
@@ -173,6 +185,7 @@ PROXY_OIDC_CLIENT_ID=${client_id}
 PROXY_OIDC_CLIENT_SECRET=${client_secret}
 PROXY_JWT_SECRET=${jwt_secret}
 PROXY_JWT_ENCRYPTION_KEY=${jwt_key}
+PROXY_RSA_PRIVATE_KEY_B64=${rsa_private_key_b64}
 PROXY_JWT_ISSUER=${jwt_issuer}
 PROXY_JWT_AUDIENCE=${jwt_aud}
 PROXY_JWT_TTL_SECONDS=${jwt_ttl}
